@@ -1,7 +1,8 @@
 import { reactive } from 'vue'
 import { CodexApiError, extractErrorMessage } from './codexErrors'
 export type Proof = { epoch: string; version: number; token: string }
-export type ControlState = { threadId: string; epoch: string; version: number; revision?: number; owner: { id: string; label: string } | null; proof: Proof | null; activity: string; turnId: string | null; transferring: boolean; desktopReleaseAvailable: boolean; executionSource?: 'web' | 'desktop' }
+export type StopTarget = { expectedTurnId: string; expectedConnectionId: string }
+export type ControlState = { threadId: string; epoch: string; version: number; revision?: number; owner: { id: string; label: string } | null; proof: Proof | null; activity: string; turnId: string | null; transferring: boolean; desktopReleaseAvailable: boolean; executionSource?: 'web' | 'desktop'; connectionId?: string | null; writerRelease?: { attemptId: string; connectionId: string; status: 'pending' | 'confirmed' | 'invalidated' } | null; queue?: { paused: boolean; reason: string; pendingMessageId: string | null; count?: number } }
 type Client = { id: string; key: string }
 export const conversationStates = reactive<Record<string, ControlState>>({})
 export function applyControlState(state: ControlState) {
@@ -77,10 +78,20 @@ export async function refreshControl(threadId: string) {
   const state = await controlRead<ControlState>('/codex-api/control/state?threadId=' + encodeURIComponent(threadId))
   return applyControlState(state)
 }
-export async function claimControl(threadId: string, takeover = false, stop = false) {
-  const state = await refreshControl(threadId)
-  return operation('claim', threadId, { epoch: state.epoch, version: state.version, takeover, stop })
+export async function claimControl(threadId: string, takeover = false, stop = false, target?: StopTarget) {
+  const state = stop ? conversationStates[threadId] : await refreshControl(threadId)
+  if (stop && (!target?.expectedTurnId || !target.expectedConnectionId)) throw new Error('任务状态待确认，请刷新后重新确认停止。')
+  return operation('claim', threadId, { epoch: state.epoch, version: state.version, takeover, stop, ...(stop ? target : {}) })
 }
+export async function stopThreadControl(threadId: string, turnId: string) {
+  let state = conversationStates[threadId]
+  if (!state?.connectionId || state.turnId !== turnId) {
+    state = await refreshControl(threadId)
+  }
+  if (!state?.connectionId || state.turnId !== turnId) throw new Error('任务轮次或宿主尚未确认，请刷新后重试停止。')
+  return operation('stop', threadId, { expectedTurnId: turnId, expectedConnectionId: state.connectionId })
+}
+export async function resumeQueueControl(threadId: string) { return operation('queue-resume', threadId) }
 export async function heartbeatControl(threadId: string) { return operation('heartbeat', threadId) }
 export async function releaseControl(threadId: string) { return operation('release', threadId) }
 export async function recheckWriterControl(threadId: string) {
@@ -94,7 +105,7 @@ export async function mutationHeaders(threadId: string, acquire = true) {
   return { ...await identityHeaders(), 'x-codex-control': JSON.stringify(state.proof) }
 }
 export function isControlledMutation(method: string) {
-  return method.startsWith('turn/') || (method.startsWith('thread/') && !['thread/read', 'thread/list', 'thread/loaded/list', 'thread/goal/get'].includes(method)) || method === 'codexui/thread/release'
+  return method.startsWith('turn/') || (method.startsWith('thread/') && !['thread/read', 'thread/list', 'thread/loaded/list', 'thread/goal/get'].includes(method)) || method === 'codexui/thread/release' || method === 'codexui/queue/steer'
 }
 export async function rpcControlHeaders(method: string, params: unknown) {
   if (!isControlledMutation(method)) return {}

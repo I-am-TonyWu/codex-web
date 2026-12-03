@@ -735,6 +735,7 @@
                   </div>
                   <QueuedMessages
                     :messages="selectedThreadQueuedMessages"
+                    :thread-id="selectedThreadId" :disabled="isSendingMessage" :busy-message-id="steeringQueueMessageId"
                     @edit="onEditQueuedMessage"
                     @steer="steerQueuedMessage"
                     @delete="removeQueuedMessage"
@@ -782,6 +783,7 @@
                   <ThreadComposer
                     v-else
                     ref="threadComposerRef"
+                    :disabled="isSendingMessage"
                     :active-thread-id="composerThreadContextId"
                     :cwd="composerCwd"
                     :collaboration-modes="availableCollaborationModes"
@@ -1158,6 +1160,7 @@ const {
   interruptSelectedThreadTurn,
   selectedThreadQueuedMessages,
   removeQueuedMessage,
+  steeringQueueMessageId,
   reorderQueuedMessage,
   steerQueuedMessage,
   setSelectedCollaborationMode,
@@ -1173,6 +1176,7 @@ const {
   pinProjectToTop,
   startPolling,
   stopPolling,
+  syncThreadStatus,
   primeSelectedThread,
   rollbackSelectedThread,
 } = useDesktopState()
@@ -1406,6 +1410,7 @@ const contentTitle = computed(() => {
   if (isHomeRoute.value) return t('Start new thread')
   return selectedThread.value?.title ?? t('Choose a thread')
 })
+const FIXED_DOCUMENT_TITLE = 'codex-web'
 const filteredMessages = computed(() =>
   messages.value.filter((message) => {
     const type = normalizeMessageType(message.messageType, message.role)
@@ -2711,7 +2716,10 @@ function onSettingsAreaClick(event: MouseEvent): void {
 
 function onDocumentVisibilityChange(): void {
   if (typeof document === 'undefined') return
-  if (document.visibilityState === 'visible') void refreshWorkspaceProjects()
+  if (document.visibilityState === 'visible') {
+    void refreshWorkspaceProjects()
+    void syncThreadStatus({ force: true })
+  }
   if (!isMobile.value) return
 
   if (document.visibilityState === 'hidden') {
@@ -2724,6 +2732,7 @@ function onDocumentVisibilityChange(): void {
 }
 
 function onWindowPageShow(event: PageTransitionEvent): void {
+  void syncThreadStatus({ force: true })
   if (!event.persisted) return
   void refreshWorkspaceProjects()
   maybeSyncAfterMobileResume()
@@ -2731,6 +2740,7 @@ function onWindowPageShow(event: PageTransitionEvent): void {
 
 function onWindowFocus(): void {
   void refreshWorkspaceProjects()
+  void syncThreadStatus({ force: true })
   void refreshSkills({ force: true })
   if (route.name === 'home') {
     void loadWorkspaceRootOptionsState()
@@ -4018,7 +4028,16 @@ watch(
   { immediate: true },
 )
 
-if (typeof document !== 'undefined') document.title = 'codex-web'
+watch(
+  () => [selectedThreadId.value, selectedThread.value?.title],
+  () => {
+    if (typeof document === 'undefined') return
+    if (document.title !== FIXED_DOCUMENT_TITLE) {
+      document.title = FIXED_DOCUMENT_TITLE
+    }
+  },
+  { immediate: true },
+)
 
 
 watch(isMobile, (mobile) => {

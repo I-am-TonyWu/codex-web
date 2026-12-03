@@ -9,15 +9,17 @@ import { homedir } from 'node:os'
 import { tmpdir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { createInterface } from 'node:readline'
-import { once } from 'node:events'
 import { writeFile } from 'node:fs/promises'
 import { isRemoteAccountMutation, remoteAccountReadParams, REMOTE_ACCOUNT_DISABLED_MESSAGE } from './remoteAccountPolicy.js'
 import { buildAppServerArgs, buildWebTurnPermissionOverrides } from './appServerRuntimeConfig.js'
 import { normalizeCodexTurnInput } from '../shared/codexTurnInput.js'
-import { ThreadWriterLifecycle, watchThreadClosed } from './threadWriterLifecycle.js'
+import { ThreadWriterLifecycle, WriterReleaseTracker, watchThreadClosed } from './threadWriterLifecycle.js'
+import { stopConfirmedTurn, type StopTarget } from './conversationStop.js'
 import { recheckThreadWriter } from './threadWriterProbe.js'
 import { DesktopThreadBridge } from './desktopThreadBridge.js'
+import { SessionSyncWatcher } from './sessionSyncWatcher.js'
 import { listNativeProjects, matchNativeProject, resolveNativeProject, saveNativeThreadProject, type ProjectClient } from './nativeProjects.js'
+import { readDesktopProjectState, updateDesktopProjectState, updateSqliteProjectState } from './desktopProjectState.js'
 import { ConversationControl, ControlError, controlCookieScope, type ControlProof, type ControlClient } from './conversationControl.js'
 import { callRpcWithRateLimitDecodeRecovery } from './rateLimitDecodeRecovery.js'
 import { handleReviewRoutes } from './reviewGit.js'
@@ -43,13 +45,36 @@ import { getZenModelCatalog } from './zenModelCatalog.js'
 import type { ZenModelMetadata } from '../types/zenModels.js'
 import { ThreadTerminalManager } from './terminalManager.js'
 import { getSpawnInvocation } from '../utils/commandInvocation.js'
-import {
-  resolveCodexCommand,
-  resolveRipgrepCommand,
-} from '../commandResolution.js'
+import { resolveCodexCommand } from '../commandResolution.js'
 import type { CollaborationModeKind, ReasoningEffort } from '../types/codex.js'
 import { isAbsoluteLikePath, normalizePathForComparison } from '../pathUtils.js'
 import { applyLocalProjectMutation, applyThreadProjectMutation, readDesktopProjectMetadata, type DesktopProjectMetadata, type LocalProjectMutation } from '../workspaceProjects.js'
+import {
+  mergeSessionSkillInputsIntoTurns,
+  mergeSessionSkillInputsIntoTurnsFromMap,
+  readCachedSessionSkillInputsByTurn,
+  parseApplyPatchInput,
+  readCachedSessionFileChangeFallback,
+  collectFileChangesForTurns,
+  reverseV4aDiff,
+  applyV4aDiff,
+  readCachedSessionCommandsMergedTurns,
+  type CollectedTurnFileInfo,
+} from './sessionLogParsers.js'
+import { THREAD_METHODS_WITH_TURNS, sanitizeThreadTurnsInlinePayloads } from './inlinePayloadSanitizer.js'
+import { searchComposerFiles } from './composerFileSearch.js'
+import { buildThreadSearchIndex, searchThreadIndex, type ThreadSearchIndex } from './threadSearch.js'
+import {
+  PROJECT_ZIP_SKIPPED_NAMES,
+  streamProjectZipWithMatcher,
+  toProjectZipFileName,
+  setProjectZipHeaders,
+  parseStoredProjectZip,
+  type ProjectZipVirtualEntry,
+  type ProjectZipIgnoreMatcher,
+} from './zipArchive.js'
+
+export { mergeSessionSkillInputsIntoTurns, sanitizeThreadTurnsInlinePayloads }
 
 type JsonRpcCall = {
   jsonrpc: '2.0'
@@ -118,18 +143,6 @@ type ChatgptAuthTokensRefreshResponse = {
   chatgptPlanType: string | null
 }
 
-type ThreadSearchDocument = {
-  id: string
-  title: string
-  preview: string
-  messageText: string
-  searchableText: string
-}
-
-type ThreadSearchIndex = {
-  docsById: Map<string, ThreadSearchDocument>
-}
-
 type ProviderModelsResponse = {
   models?: ZenModelMetadata[]
   data: string[]
@@ -141,9 +154,7 @@ const PROVIDER_MODELS_FETCH_TIMEOUT_MS = 5_000
 
 const THREAD_RESPONSE_TURN_LIMIT = 10
 const THREAD_TURN_PAGE_READ_CACHE_TTL_MS = 30_000
-const THREAD_METHODS_WITH_TURNS = new Set(['thread/read', 'thread/resume', 'thread/fork', 'thread/rollback'])
 const THREAD_METHODS_WITH_THREAD_SNAPSHOT = new Set([...THREAD_METHODS_WITH_TURNS, 'thread/start'])
-const THREAD_SEARCH_FULL_TEXT_THREAD_LIMIT = 100
 const PROJECTLESS_THREAD_DIRECTORY_MAX_ATTEMPTS = 100
 const PROJECTLESS_THREAD_READABLE_DIRECTORY_ATTEMPTS = 20
 const PROJECTLESS_THREAD_SLUG_MAX_LENGTH = 80
@@ -153,181 +164,6 @@ const API_PERF_BODY_MB_THRESHOLD_ENV_KEY = 'CODEXUI_API_PERF_BODY_MB_THRESHOLD'
 const DEFAULT_API_PERF_MS_THRESHOLD = 300
 const DEFAULT_API_PERF_BODY_MB_THRESHOLD = 1
 const MB_DIVISOR = 1024 * 1024
-
-type SessionRecoveredFileChange = {
-  path: string
-  operation: 'add' | 'delete' | 'update'
-  movedToPath: string | null
-  diff: string
-  addedLineCount: number
-  removedLineCount: number
-}
-
-type SessionRecoveredTurnFileChanges = {
-  turnId: string
-  turnIndex: number
-  fileChanges: SessionRecoveredFileChange[]
-}
-
-type SessionRecoveredSkillInput = {
-  name: string
-  path: string
-}
-
-type SessionSkillInputCacheEntry = {
-  size: number
-  mtimeMs: number
-  skillsByTurnId: Map<string, SessionRecoveredSkillInput[]>
-}
-
-const SESSION_SKILL_INPUT_CACHE_LIMIT = 64
-const sessionSkillInputCache = new Map<string, SessionSkillInputCacheEntry>()
-
-function parseSessionSkillText(value: string): SessionRecoveredSkillInput | null {
-  const trimmed = value.trim()
-  if (!trimmed.startsWith('<skill>')) return null
-  const name = trimmed.match(/<name>\s*([\s\S]*?)\s*<\/name>/u)?.[1]?.trim() ?? ''
-  const path = trimmed.match(/<path>\s*([\s\S]*?)\s*<\/path>/u)?.[1]?.trim() ?? ''
-  if (!name || !path) return null
-  return { name, path }
-}
-
-function buildSessionSkillInputsByTurn(sessionLogRaw: string): Map<string, SessionRecoveredSkillInput[]> {
-  let currentTurnId = ''
-  const skillsByTurnId = new Map<string, SessionRecoveredSkillInput[]>()
-
-  for (const line of sessionLogRaw.split('\n')) {
-    if (!line.trim()) continue
-    let row: Record<string, unknown> | null = null
-    try {
-      row = JSON.parse(line) as Record<string, unknown>
-    } catch {
-      continue
-    }
-
-    if (row.type === 'turn_context') {
-      const payloadRecord = asRecord(row.payload)
-      currentTurnId = readNonEmptyString(payloadRecord?.turn_id) || currentTurnId
-      continue
-    }
-    if (row.type === 'event_msg') {
-      const payloadRecord = asRecord(row.payload)
-      if (payloadRecord?.type === 'task_started') {
-        currentTurnId = readNonEmptyString(payloadRecord.turn_id) || currentTurnId
-      }
-      continue
-    }
-
-    if (row.type !== 'response_item' || !currentTurnId) continue
-    const payloadRecord = asRecord(row.payload)
-    if (payloadRecord?.type !== 'message' || payloadRecord.role !== 'user') continue
-    const content = Array.isArray(payloadRecord.content) ? payloadRecord.content : []
-
-    for (const contentItem of content) {
-      const contentRecord = asRecord(contentItem)
-      if (contentRecord?.type !== 'input_text' || typeof contentRecord.text !== 'string') continue
-      const skill = parseSessionSkillText(contentRecord.text)
-      if (!skill) continue
-      const existing = skillsByTurnId.get(currentTurnId) ?? []
-      if (!existing.some((item) => item.path === skill.path)) {
-        existing.push(skill)
-        skillsByTurnId.set(currentTurnId, existing)
-      }
-    }
-  }
-
-  return skillsByTurnId
-}
-
-async function readCachedSessionSkillInputsByTurn(sessionPath: string): Promise<Map<string, SessionRecoveredSkillInput[]>> {
-  const sessionStat = await stat(sessionPath)
-  const cached = sessionSkillInputCache.get(sessionPath)
-  if (cached && cached.size === sessionStat.size && cached.mtimeMs === sessionStat.mtimeMs) {
-    return cached.skillsByTurnId
-  }
-
-  const sessionLogRaw = await readFile(sessionPath, 'utf8')
-  const skillsByTurnId = buildSessionSkillInputsByTurn(sessionLogRaw)
-  sessionSkillInputCache.set(sessionPath, {
-    size: sessionStat.size,
-    mtimeMs: sessionStat.mtimeMs,
-    skillsByTurnId,
-  })
-  if (sessionSkillInputCache.size > SESSION_SKILL_INPUT_CACHE_LIMIT) {
-    const oldestKey = sessionSkillInputCache.keys().next().value
-    if (oldestKey) sessionSkillInputCache.delete(oldestKey)
-  }
-  return skillsByTurnId
-}
-
-function mergeSessionSkillInputsIntoTurnsFromMap(
-  turns: unknown[],
-  skillsByTurnId: Map<string, SessionRecoveredSkillInput[]>,
-): unknown[] {
-  const turnIds = new Set<string>()
-  for (const turn of turns) {
-    const turnRecord = asRecord(turn)
-    const turnId = readNonEmptyString(turnRecord?.id)
-    if (turnId) turnIds.add(turnId)
-  }
-  if (turnIds.size === 0) return turns
-
-  if (skillsByTurnId.size === 0) return turns
-
-  let changed = false
-  const nextTurns = turns.map((turn) => {
-    const turnRecord = asRecord(turn)
-    const turnId = readNonEmptyString(turnRecord?.id)
-    const skills = turnId ? skillsByTurnId.get(turnId) : undefined
-    const items = Array.isArray(turnRecord?.items) ? turnRecord.items : null
-    if (!turnRecord || !skills || skills.length === 0 || !items) return turn
-
-    let targetUserMessageIndex = -1
-    for (let index = items.length - 1; index >= 0; index -= 1) {
-      const itemRecord = asRecord(items[index])
-      if (itemRecord?.type === 'userMessage' && Array.isArray(itemRecord.content)) {
-        targetUserMessageIndex = index
-        break
-      }
-    }
-    if (targetUserMessageIndex < 0) return turn
-
-    let addedToMessage = false
-    const nextItems = items.map((item, index) => {
-      const itemRecord = asRecord(item)
-      const content = Array.isArray(itemRecord?.content) ? itemRecord.content : null
-      if (index !== targetUserMessageIndex || itemRecord?.type !== 'userMessage' || !content) return item
-
-      const existingSkillPaths = new Set(
-        content.flatMap((contentItem) => {
-          const contentRecord = asRecord(contentItem)
-          const path = typeof contentRecord?.path === 'string' ? contentRecord.path.trim() : ''
-          return (contentRecord?.type === 'skill' || contentRecord?.type === 'mention') && path ? [path] : []
-        }),
-      )
-      const missingSkills = skills.filter((skill) => !existingSkillPaths.has(skill.path))
-      if (missingSkills.length === 0) return item
-
-      addedToMessage = true
-      changed = true
-      return {
-        ...itemRecord,
-        content: [
-          ...content,
-          ...missingSkills.map((skill) => ({ type: skill.path.startsWith('plugin://') ? 'mention' : 'skill', name: skill.name, path: skill.path })),
-        ],
-      }
-    })
-
-    return addedToMessage ? { ...turnRecord, items: nextItems } : turn
-  })
-
-  return changed ? nextTurns : turns
-}
-
-export function mergeSessionSkillInputsIntoTurns(turns: unknown[], sessionLogRaw: string): unknown[] {
-  return mergeSessionSkillInputsIntoTurnsFromMap(turns, buildSessionSkillInputsByTurn(sessionLogRaw))
-}
 
 async function mergeSessionSkillInputsIntoThreadResult(result: unknown): Promise<unknown> {
   const record = asRecord(result)
@@ -439,367 +275,10 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null
 }
 
-function isInlineDataUrl(value: string): boolean {
-  return /^data:/iu.test(value.trim())
-}
-
-function inferImageMimeTypeFromBytes(bytes: Uint8Array): string | null {
-  if (
-    bytes.length >= 8 &&
-    bytes[0] === 0x89 &&
-    bytes[1] === 0x50 &&
-    bytes[2] === 0x4e &&
-    bytes[3] === 0x47 &&
-    bytes[4] === 0x0d &&
-    bytes[5] === 0x0a &&
-    bytes[6] === 0x1a &&
-    bytes[7] === 0x0a
-  ) {
-    return 'image/png'
-  }
-  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
-    return 'image/jpeg'
-  }
-  if (
-    bytes.length >= 12 &&
-    bytes[0] === 0x52 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x46 &&
-    bytes[8] === 0x57 &&
-    bytes[9] === 0x45 &&
-    bytes[10] === 0x42 &&
-    bytes[11] === 0x50
-  ) {
-    return 'image/webp'
-  }
-  if (
-    bytes.length >= 6 &&
-    bytes[0] === 0x47 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x38 &&
-    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
-    bytes[5] === 0x61
-  ) {
-    return 'image/gif'
-  }
-  return null
-}
-
-function inferImageMimeTypeFromBase64(value: string): string | null {
-  const compact = value.trim().replace(/\s+/gu, '')
-  if (compact.length < 32 || !/^[A-Za-z0-9+/]+={0,2}$/u.test(compact)) return null
-  try {
-    return inferImageMimeTypeFromBytes(Buffer.from(compact.slice(0, 64), 'base64'))
-  } catch {
-    return null
-  }
-}
-
-function normalizeBase64ImageDataUrl(value: string, mimeType: string): string | null {
-  const trimmed = value.trim()
-  if (!trimmed) return null
-  if (isInlineDataUrl(trimmed)) {
-    return /^data:image\//iu.test(trimmed) ? trimmed : null
-  }
-  const compact = trimmed.replace(/\s+/gu, '')
-  const inferredMimeType = inferImageMimeTypeFromBase64(compact)
-  if (!inferredMimeType) return null
-  const normalizedMimeType = mimeType.trim().toLowerCase()
-  const finalMimeType = normalizedMimeType.startsWith('image/') && normalizedMimeType !== 'image/*'
-    ? normalizedMimeType
-    : inferredMimeType
-  return `data:${finalMimeType};base64,${compact}`
-}
-
-function extensionFromMimeType(mimeType: string): string {
-  const normalized = mimeType.trim().toLowerCase()
-  if (normalized === 'image/png') return '.png'
-  if (normalized === 'image/jpeg') return '.jpg'
-  if (normalized === 'image/webp') return '.webp'
-  if (normalized === 'image/gif') return '.gif'
-  if (normalized === 'image/svg+xml') return '.svg'
-  if (normalized === 'application/pdf') return '.pdf'
-  return ''
-}
-
 function asNonEmptyString(value: unknown): string | null {
   if (typeof value !== 'string') return null
   const trimmed = value.trim()
   return trimmed.length > 0 ? trimmed : null
-}
-
-function toAttachmentLinkTarget(block: Record<string, unknown>, fallback: string): string {
-  const candidate = asNonEmptyString(block.path)
-    ?? asNonEmptyString(block.file_path)
-    ?? asNonEmptyString(block.filename)
-    ?? asNonEmptyString(block.file_id)
-    ?? fallback
-  if (candidate.startsWith('file://')) return candidate
-  if (candidate.startsWith('/')) return `file://${candidate}`
-  return `attachment://${candidate}`
-}
-
-async function persistInlineDataUrlToLocalFile(dataUrl: string, baseName: string): Promise<string | null> {
-  const trimmed = dataUrl.trim()
-  const match = /^data:([^;,]*)(;base64)?,(.*)$/isu.exec(trimmed)
-  if (!match) return null
-  const mimeType = (match[1] ?? '').trim().toLowerCase()
-  const encodedPayload = match[3] ?? ''
-  let bytes: Buffer
-  try {
-    bytes = match[2]
-      ? Buffer.from(encodedPayload, 'base64')
-      : Buffer.from(decodeURIComponent(encodedPayload), 'utf8')
-  } catch {
-    return null
-  }
-  if (bytes.length === 0) return null
-
-  const hash = createHash('sha1').update(bytes).digest('hex')
-  const ext = extensionFromMimeType(mimeType)
-  const mediaDir = join(tmpdir(), 'codex-web-inline-media')
-  await mkdir(mediaDir, { recursive: true })
-  const fileName = `${baseName}-${hash}${ext}`
-  const filePath = join(mediaDir, fileName)
-  try {
-    await stat(filePath)
-  } catch {
-    await writeFile(filePath, bytes)
-  }
-  return filePath
-}
-
-function toLocalImageProxyUrl(path: string): string {
-  return `/codex-local-image?path=${encodeURIComponent(path)}`
-}
-
-const INLINE_IMAGE_FIELD_NAMES = new Set([
-  'b64_json',
-  'image',
-  'image_url',
-  'images',
-  'result',
-  'url',
-])
-
-type InlinePayloadSanitizeContext = {
-  turnId: string
-  itemId: string
-  blockIndex: number
-  fieldName?: string
-}
-
-function isPotentialInlineImageField(fieldName: string | undefined): boolean {
-  return typeof fieldName === 'string' && INLINE_IMAGE_FIELD_NAMES.has(fieldName)
-}
-
-async function sanitizeInlineImageString(
-  value: string,
-  context: InlinePayloadSanitizeContext,
-): Promise<{ value: string; changed: boolean }> {
-  if (!isPotentialInlineImageField(context.fieldName)) {
-    return { value, changed: false }
-  }
-
-  const dataUrl = normalizeBase64ImageDataUrl(value, 'image/*')
-  if (!dataUrl) return { value, changed: false }
-
-  const localUrl = await persistInlineDataUrlToLocalFile(
-    dataUrl,
-    `inline-image-${context.turnId}-${context.itemId}-${context.fieldName}-${String(context.blockIndex)}`,
-  )
-  if (!localUrl) return { value, changed: false }
-
-  return { value: toLocalImageProxyUrl(localUrl), changed: true }
-}
-
-async function sanitizeInlineUserContentBlock(
-  block: unknown,
-  context: InlinePayloadSanitizeContext,
-): Promise<unknown> {
-  const record = asRecord(block)
-  if (!record) return block
-
-  const type = asNonEmptyString(record.type) ?? ''
-  const imageUrl = asNonEmptyString(record.url) ?? asNonEmptyString(record.image_url)
-  if (imageUrl && isInlineDataUrl(imageUrl)) {
-    const localUrl = await persistInlineDataUrlToLocalFile(imageUrl, `inline-image-${context.turnId}-${context.itemId}-${String(context.blockIndex)}`)
-    if (localUrl) {
-      const nextRecord = { ...record }
-      if (typeof record.url === 'string') {
-        nextRecord.url = toLocalImageProxyUrl(localUrl)
-      }
-      if (typeof record.image_url === 'string') {
-        nextRecord.image_url = toLocalImageProxyUrl(localUrl)
-      }
-      return {
-        ...nextRecord,
-        type: 'image',
-      }
-    }
-    const target = toAttachmentLinkTarget(record, `inline-image/${context.turnId}/${context.itemId}/${String(context.blockIndex)}`)
-    return {
-      type: 'text',
-      text: `Image attachment: ${target}`,
-    }
-  }
-
-  if (type === 'imageGeneration' || type === 'image_generation') {
-    const rawResult = asNonEmptyString(record.result)
-      ?? asNonEmptyString(record.b64_json)
-      ?? asNonEmptyString(record.image)
-    const mimeType = asNonEmptyString(record.mime_type)
-      ?? asNonEmptyString(record.mimeType)
-      ?? 'image/png'
-    const dataUrl = rawResult ? normalizeBase64ImageDataUrl(rawResult, mimeType) : null
-    if (dataUrl) {
-      const localUrl = await persistInlineDataUrlToLocalFile(dataUrl, `generated-image-${context.turnId}-${context.itemId}`)
-      if (localUrl) {
-        return {
-          ...record,
-          type: 'imageView',
-          path: localUrl,
-          imagePurpose: 'generated',
-        }
-      }
-    }
-  }
-
-  const inlineFileData = asNonEmptyString(record.file_data)
-    ?? asNonEmptyString(record.data)
-    ?? asNonEmptyString(record.base64)
-  if ((type.includes('file') || type === 'input_file' || type === 'file') && inlineFileData) {
-    const mimeType = asNonEmptyString(record.mime_type) ?? 'application/octet-stream'
-    const fileDataUrl = `data:${mimeType};base64,${inlineFileData}`
-    const localUrl = await persistInlineDataUrlToLocalFile(fileDataUrl, `inline-file-${context.turnId}-${context.itemId}-${String(context.blockIndex)}`)
-    if (localUrl) {
-      return {
-        type: 'text',
-        text: `File attachment: ${localUrl}`,
-      }
-    }
-    const target = toAttachmentLinkTarget(record, `inline-file/${context.turnId}/${context.itemId}/${String(context.blockIndex)}`)
-    return {
-      type: 'text',
-      text: `File attachment: ${target}`,
-    }
-  }
-
-  return block
-}
-
-async function sanitizeInlinePayloadDeep(
-  value: unknown,
-  context: InlinePayloadSanitizeContext,
-): Promise<{ value: unknown; changed: boolean }> {
-  const maybeBlock = await sanitizeInlineUserContentBlock(value, context)
-  if (maybeBlock !== value) {
-    return { value: maybeBlock, changed: true }
-  }
-
-  if (typeof value === 'string') {
-    return sanitizeInlineImageString(value, context)
-  }
-
-  if (Array.isArray(value)) {
-    let changed = false
-    const nextArray: unknown[] = []
-    for (let index = 0; index < value.length; index += 1) {
-      const nested = await sanitizeInlinePayloadDeep(value[index], {
-        turnId: context.turnId,
-        itemId: context.itemId,
-        blockIndex: index,
-        fieldName: context.fieldName,
-      })
-      if (nested.changed) changed = true
-      nextArray.push(nested.value)
-    }
-    return changed ? { value: nextArray, changed: true } : { value, changed: false }
-  }
-
-  const record = asRecord(value)
-  if (!record) return { value, changed: false }
-
-  let changed = false
-  const nextRecord: Record<string, unknown> = {}
-  for (const [key, nestedValue] of Object.entries(record)) {
-    const nested = await sanitizeInlinePayloadDeep(nestedValue, {
-      turnId: context.turnId,
-      itemId: context.itemId,
-      blockIndex: context.blockIndex,
-      fieldName: key,
-    })
-    if (nested.changed) changed = true
-    nextRecord[key] = nested.value
-  }
-
-  return changed ? { value: nextRecord, changed: true } : { value, changed: false }
-}
-
-export async function sanitizeThreadTurnsInlinePayloads(method: string, result: unknown): Promise<unknown> {
-  if (!THREAD_METHODS_WITH_TURNS.has(method)) return result
-
-  const record = asRecord(result)
-  const thread = asRecord(record?.thread)
-  const turns = Array.isArray(thread?.turns) ? thread.turns : null
-  if (!record || !thread || !turns || turns.length === 0) return result
-
-  let changed = false
-  const nextTurns: unknown[] = []
-  for (let turnIndex = 0; turnIndex < turns.length; turnIndex += 1) {
-    const turn = turns[turnIndex]
-    const turnRecord = asRecord(turn)
-    const turnId = asNonEmptyString(turnRecord?.id) ?? 'turn'
-    const items = Array.isArray(turnRecord?.items) ? turnRecord.items : null
-    if (!turnRecord || !items) {
-      nextTurns.push(turn)
-      continue
-    }
-
-    let itemChanged = false
-    const nextItems: unknown[] = []
-    for (let itemIndex = 0; itemIndex < items.length; itemIndex += 1) {
-      const item = items[itemIndex]
-      const itemRecord = asRecord(item)
-      const itemId = asNonEmptyString(itemRecord?.id) ?? 'item'
-      if (!itemRecord) {
-        nextItems.push(item)
-        continue
-      }
-      const sanitizedItem = await sanitizeInlinePayloadDeep(item, {
-        turnId,
-        itemId,
-        blockIndex: itemIndex + turnIndex,
-      })
-      if (!sanitizedItem.changed) {
-        nextItems.push(item)
-        continue
-      }
-      itemChanged = true
-      nextItems.push(sanitizedItem.value)
-    }
-
-    if (!itemChanged) {
-      nextTurns.push(turn)
-      continue
-    }
-    changed = true
-    nextTurns.push({
-      ...turnRecord,
-      items: nextItems,
-    })
-  }
-
-  if (!changed) return result
-  return {
-    ...record,
-    thread: {
-      ...thread,
-      turns: nextTurns,
-    },
-  }
 }
 
 function trimThreadTurnsInRpcResult(method: string, result: unknown): unknown {
@@ -976,67 +455,6 @@ function setJson(res: ServerResponse, statusCode: number, payload: unknown): voi
   res.end(JSON.stringify(payload))
 }
 
-const PROJECT_ZIP_SKIPPED_NAMES = new Set([
-  '.build',
-  '.cache',
-  '.coverage',
-  '.DS_Store',
-  '.eggs',
-  '.eslintcache',
-  '.gradle',
-  '.git',
-  '.ipynb_checkpoints',
-  '.mypy_cache',
-  '.next',
-  '.nox',
-  '.nuxt',
-  '.nyc_output',
-  '.parcel-cache',
-  '.pytest_cache',
-  '.ruff_cache',
-  '.svelte-kit',
-  '.turbo',
-  '.tox',
-  '.venv',
-  '.vite',
-  '__pycache__',
-  'bin',
-  'build',
-  'coverage',
-  'DerivedData',
-  'dist',
-  'htmlcov',
-  'node_modules',
-  'obj',
-  'target',
-  'venv',
-])
-
-type ZipCentralDirectoryEntry = {
-  path: string
-  crc32: number
-  compressedSize: number
-  uncompressedSize: number
-  localHeaderOffset: number
-  dosTime: number
-  dosDate: number
-  externalAttributes: number
-  isDirectory: boolean
-}
-
-type ProjectZipVirtualEntry = {
-  path: string
-  data?: Buffer
-  filePath?: string
-  mtime: Date
-}
-
-type ParsedProjectZipEntry = {
-  path: string
-  data: Buffer
-  isDirectory: boolean
-}
-
 type ImportedSessionRecord = {
   id: string
   path: string
@@ -1053,143 +471,6 @@ type ImportedSessionRecord = {
 type ExportedThreadMetadata = {
   title: string
   updatedAtMs: number
-}
-
-const ZIP_CRC_TABLE = new Uint32Array(256)
-for (let index = 0; index < ZIP_CRC_TABLE.length; index += 1) {
-  let value = index
-  for (let bit = 0; bit < 8; bit += 1) {
-    value = (value & 1) ? (0xedb88320 ^ (value >>> 1)) : (value >>> 1)
-  }
-  ZIP_CRC_TABLE[index] = value >>> 0
-}
-
-function updateZipCrc32(crc: number, chunk: Buffer): number {
-  let value = crc
-  for (let index = 0; index < chunk.length; index += 1) {
-    value = (value >>> 8) ^ ZIP_CRC_TABLE[(value ^ chunk[index]) & 0xff]
-  }
-  return value >>> 0
-}
-
-function toDosDateTime(date: Date): { dosDate: number; dosTime: number } {
-  const year = Math.max(1980, Math.min(2107, date.getFullYear()))
-  const month = date.getMonth() + 1
-  const day = date.getDate()
-  const hours = date.getHours()
-  const minutes = date.getMinutes()
-  const seconds = Math.floor(date.getSeconds() / 2)
-  return {
-    dosDate: ((year - 1980) << 9) | (month << 5) | day,
-    dosTime: (hours << 11) | (minutes << 5) | seconds,
-  }
-}
-
-function assertZipUInt32(value: number, label: string): void {
-  if (!Number.isFinite(value) || value < 0 || value > 0xffffffff) {
-    throw new Error(`${label} is too large for ZIP export`)
-  }
-}
-
-function assertZipEntryCount(value: number): void {
-  if (value > 0xffff) {
-    throw new Error('Project has too many files for ZIP export')
-  }
-}
-
-function addZipOffset(offset: number, size: number): number {
-  const next = offset + size
-  assertZipUInt32(next, 'ZIP archive')
-  return next
-}
-
-function writeZipUInt32(buffer: Buffer, value: number, offset: number): void {
-  buffer.writeUInt32LE(value >>> 0, offset)
-}
-
-function buildZipLocalHeader(path: string, timestamp: Date): Buffer {
-  const name = Buffer.from(path, 'utf8')
-  const { dosDate, dosTime } = toDosDateTime(timestamp)
-  const header = Buffer.alloc(30 + name.length)
-  writeZipUInt32(header, 0x04034b50, 0)
-  header.writeUInt16LE(20, 4)
-  header.writeUInt16LE(0x0808, 6)
-  header.writeUInt16LE(0, 8)
-  header.writeUInt16LE(dosTime, 10)
-  header.writeUInt16LE(dosDate, 12)
-  header.writeUInt16LE(name.length, 26)
-  name.copy(header, 30)
-  return header
-}
-
-function buildZipDataDescriptor(crc32: number, size: number): Buffer {
-  assertZipUInt32(size, 'Project file')
-  const descriptor = Buffer.alloc(16)
-  writeZipUInt32(descriptor, 0x08074b50, 0)
-  writeZipUInt32(descriptor, crc32, 4)
-  writeZipUInt32(descriptor, size, 8)
-  writeZipUInt32(descriptor, size, 12)
-  return descriptor
-}
-
-function buildZipCentralHeader(entry: ZipCentralDirectoryEntry): Buffer {
-  assertZipUInt32(entry.localHeaderOffset, 'ZIP local header offset')
-  const name = Buffer.from(entry.path, 'utf8')
-  const header = Buffer.alloc(46 + name.length)
-  writeZipUInt32(header, 0x02014b50, 0)
-  header.writeUInt16LE(0x0314, 4)
-  header.writeUInt16LE(20, 6)
-  header.writeUInt16LE(0x0808, 8)
-  header.writeUInt16LE(0, 10)
-  header.writeUInt16LE(entry.dosTime, 12)
-  header.writeUInt16LE(entry.dosDate, 14)
-  writeZipUInt32(header, entry.crc32, 16)
-  writeZipUInt32(header, entry.compressedSize, 20)
-  writeZipUInt32(header, entry.uncompressedSize, 24)
-  header.writeUInt16LE(name.length, 28)
-  writeZipUInt32(header, entry.externalAttributes, 38)
-  writeZipUInt32(header, entry.localHeaderOffset, 42)
-  name.copy(header, 46)
-  return header
-}
-
-function buildZipEndOfCentralDirectory(entryCount: number, centralSize: number, centralOffset: number): Buffer {
-  assertZipUInt32(centralSize, 'ZIP central directory')
-  assertZipUInt32(centralOffset, 'ZIP central directory offset')
-  assertZipEntryCount(entryCount)
-  const footer = Buffer.alloc(22)
-  writeZipUInt32(footer, 0x06054b50, 0)
-  footer.writeUInt16LE(entryCount, 8)
-  footer.writeUInt16LE(entryCount, 10)
-  writeZipUInt32(footer, centralSize, 12)
-  writeZipUInt32(footer, centralOffset, 16)
-  return footer
-}
-
-function toZipEntryPath(root: string, absolutePath: string, isDirectory: boolean): string {
-  const path = relative(root, absolutePath).split(sep).join('/')
-  return isDirectory && !path.endsWith('/') ? `${path}/` : path
-}
-
-async function writeZipChunk(res: ServerResponse, chunk: Buffer): Promise<void> {
-  if (res.destroyed || res.writableEnded) {
-    throw new Error('Response closed during ZIP export')
-  }
-  if (!res.write(chunk)) {
-    await Promise.race([
-      once(res, 'drain'),
-      once(res, 'close').then(() => {
-        throw new Error('Response closed during ZIP export')
-      }),
-      once(res, 'error').then(([error]) => {
-        throw error instanceof Error ? error : new Error('Response failed during ZIP export')
-      }),
-    ])
-  }
-}
-
-type ProjectZipIgnoreMatcher = {
-  isIgnored: (path: string) => boolean
 }
 
 async function createProjectZipIgnoreMatcher(root: string): Promise<ProjectZipIgnoreMatcher> {
@@ -1212,127 +493,6 @@ async function createProjectZipIgnoreMatcher(root: string): Promise<ProjectZipIg
   } catch {
     return { isIgnored: () => false }
   }
-}
-
-async function* walkProjectZipEntries(
-  root: string,
-  ignoreMatcher: ProjectZipIgnoreMatcher,
-  current = root,
-): AsyncGenerator<{ path: string; isDirectory: boolean; mtime: Date }> {
-  const entries = await readdir(current, { withFileTypes: true })
-  for (const entry of entries) {
-    if (PROJECT_ZIP_SKIPPED_NAMES.has(entry.name)) continue
-    const absolutePath = join(current, entry.name)
-    if (ignoreMatcher.isIgnored(absolutePath)) continue
-    const info = await lstat(absolutePath)
-    if (info.isSymbolicLink()) continue
-    if (info.isDirectory()) {
-      yield { path: absolutePath, isDirectory: true, mtime: info.mtime }
-      yield* walkProjectZipEntries(root, ignoreMatcher, absolutePath)
-    } else if (info.isFile()) {
-      yield { path: absolutePath, isDirectory: false, mtime: info.mtime }
-    }
-  }
-}
-
-async function writeProjectZipEntry(
-  res: ServerResponse,
-  centralEntries: ZipCentralDirectoryEntry[],
-  offset: number,
-  entry: { zipPath: string; mtime: Date; isDirectory: boolean; chunks: AsyncIterable<Buffer> },
-): Promise<number> {
-  if (!entry.zipPath) return offset
-  const localHeaderOffset = offset
-  const localHeader = buildZipLocalHeader(entry.zipPath, entry.mtime)
-  await writeZipChunk(res, localHeader)
-  offset = addZipOffset(offset, localHeader.length)
-
-  let crc = 0xffffffff
-  let size = 0
-  if (!entry.isDirectory) {
-    for await (const buffer of entry.chunks) {
-      crc = updateZipCrc32(crc, buffer)
-      size += buffer.length
-      assertZipUInt32(size, 'Project file')
-      await writeZipChunk(res, buffer)
-      offset = addZipOffset(offset, buffer.length)
-    }
-  }
-
-  const crc32 = (crc ^ 0xffffffff) >>> 0
-  const descriptor = buildZipDataDescriptor(crc32, size)
-  await writeZipChunk(res, descriptor)
-  offset = addZipOffset(offset, descriptor.length)
-
-  assertZipEntryCount(centralEntries.length + 1)
-  const { dosDate, dosTime } = toDosDateTime(entry.mtime)
-  centralEntries.push({
-    path: entry.zipPath,
-    crc32,
-    compressedSize: size,
-    uncompressedSize: size,
-    localHeaderOffset,
-    dosDate,
-    dosTime,
-    externalAttributes: entry.isDirectory ? 0x10 : 0,
-    isDirectory: entry.isDirectory,
-  })
-  return offset
-}
-
-async function* singleZipBufferChunk(data: Buffer): AsyncGenerator<Buffer> {
-  yield data
-}
-
-async function streamProjectZip(root: string, res: ServerResponse, virtualEntries: ProjectZipVirtualEntry[] = []): Promise<void> {
-  const centralEntries: ZipCentralDirectoryEntry[] = []
-  let offset = 0
-  const ignoreMatcher = await createProjectZipIgnoreMatcher(root)
-
-  for await (const entry of walkProjectZipEntries(root, ignoreMatcher)) {
-    const zipPath = toZipEntryPath(root, entry.path, entry.isDirectory)
-    if (zipPath === '.codex-project/manifest.json') continue
-    offset = await writeProjectZipEntry(res, centralEntries, offset, {
-      zipPath,
-      mtime: entry.mtime,
-      isDirectory: entry.isDirectory,
-      chunks: entry.isDirectory ? singleZipBufferChunk(Buffer.alloc(0)) : createReadStream(entry.path) as AsyncIterable<Buffer>,
-    })
-  }
-
-  for (const entry of virtualEntries) {
-    offset = await writeProjectZipEntry(res, centralEntries, offset, {
-      zipPath: entry.path,
-      mtime: entry.mtime,
-      isDirectory: false,
-      chunks: entry.filePath ? createReadStream(entry.filePath) as AsyncIterable<Buffer> : singleZipBufferChunk(entry.data ?? Buffer.alloc(0)),
-    })
-  }
-
-  const centralOffset = offset
-  let centralSize = 0
-  for (const entry of centralEntries) {
-    const header = buildZipCentralHeader(entry)
-    await writeZipChunk(res, header)
-    centralSize = addZipOffset(centralSize, header.length)
-    offset = addZipOffset(offset, header.length)
-  }
-  const footer = buildZipEndOfCentralDirectory(centralEntries.length, centralSize, centralOffset)
-  await writeZipChunk(res, footer)
-}
-
-function toProjectZipFileName(cwd: string): string {
-  const rawName = basename(cwd) || 'project'
-  const safeName = rawName.replace(/[^\w.-]+/g, '-').replace(/^-+|-+$/g, '') || 'project'
-  return `${safeName}.zip`
-}
-
-function setProjectZipHeaders(res: ServerResponse, fileName: string): void {
-  const encodedName = encodeURIComponent(fileName)
-  res.statusCode = 200
-  res.setHeader('Content-Type', 'application/zip')
-  res.setHeader('Content-Disposition', `attachment; filename="${fileName.replace(/"/g, '')}"; filename*=UTF-8''${encodedName}`)
-  res.setHeader('Cache-Control', 'private, no-store')
 }
 
 function isSameOrDescendantPath(candidate: string, root: string): boolean {
@@ -1816,62 +976,6 @@ async function collectProjectChatZipEntries(projectRoot: string): Promise<Projec
       data: Buffer.from(JSON.stringify({ version: 2, titles: exportedTitles, threads: exportedThreads }, null, 2)),
       mtime: new Date(),
     })
-  }
-  return entries
-}
-
-function readZipUInt16(buffer: Buffer, offset: number): number {
-  if (offset + 2 > buffer.length) throw new Error('Invalid project ZIP')
-  return buffer.readUInt16LE(offset)
-}
-
-function readZipUInt32(buffer: Buffer, offset: number): number {
-  if (offset + 4 > buffer.length) throw new Error('Invalid project ZIP')
-  return buffer.readUInt32LE(offset)
-}
-
-function normalizeImportedZipPath(value: string): string {
-  const normalized = value.replace(/\\/g, '/').replace(/^\/+/u, '')
-  const segments = normalized.endsWith('/') ? normalized.slice(0, -1).split('/') : normalized.split('/')
-  if (!normalized || segments.some((segment) => !segment || segment === '.' || segment === '..')) {
-    throw new Error('Project ZIP contains an unsafe path')
-  }
-  return normalized
-}
-
-function parseStoredProjectZip(buffer: Buffer): ParsedProjectZipEntry[] {
-  const eocdSignature = Buffer.from([0x50, 0x4b, 0x05, 0x06])
-  const eocdOffset = buffer.lastIndexOf(eocdSignature)
-  if (eocdOffset < 0) throw new Error('Project ZIP is missing a central directory')
-  const entryCount = readZipUInt16(buffer, eocdOffset + 10)
-  const centralOffset = readZipUInt32(buffer, eocdOffset + 16)
-  const entries: ParsedProjectZipEntry[] = []
-  let cursor = centralOffset
-
-  for (let index = 0; index < entryCount; index += 1) {
-    if (readZipUInt32(buffer, cursor) !== 0x02014b50) throw new Error('Project ZIP central directory is invalid')
-    const method = readZipUInt16(buffer, cursor + 10)
-    if (method !== 0) throw new Error('Project ZIP import only supports stored entries')
-    const compressedSize = readZipUInt32(buffer, cursor + 20)
-    const fileNameLength = readZipUInt16(buffer, cursor + 28)
-    const extraLength = readZipUInt16(buffer, cursor + 30)
-    const commentLength = readZipUInt16(buffer, cursor + 32)
-    const externalAttributes = readZipUInt32(buffer, cursor + 38)
-    const localHeaderOffset = readZipUInt32(buffer, cursor + 42)
-    const rawPath = buffer.subarray(cursor + 46, cursor + 46 + fileNameLength).toString('utf8')
-    const path = normalizeImportedZipPath(rawPath)
-    const isDirectory = path.endsWith('/') || ((externalAttributes >>> 4) & 0x10) === 0x10
-
-    if (readZipUInt32(buffer, localHeaderOffset) !== 0x04034b50) throw new Error('Project ZIP local header is invalid')
-    const localNameLength = readZipUInt16(buffer, localHeaderOffset + 26)
-    const localExtraLength = readZipUInt16(buffer, localHeaderOffset + 28)
-    const dataOffset = localHeaderOffset + 30 + localNameLength + localExtraLength
-    entries.push({
-      path,
-      data: isDirectory ? Buffer.alloc(0) : buffer.subarray(dataOffset, dataOffset + compressedSize),
-      isDirectory,
-    })
-    cursor += 46 + fileNameLength + extraLength + commentLength
   }
   return entries
 }
@@ -2365,44 +1469,6 @@ async function readProviderModelIdsForProvider(
   return readProviderBackedModelIds(appServer)
 }
 
-function extractThreadMessageText(threadReadPayload: unknown): string {
-  const payload = asRecord(threadReadPayload)
-  const thread = asRecord(payload?.thread)
-  const turns = Array.isArray(thread?.turns) ? thread.turns : []
-  const parts: string[] = []
-
-  for (const turn of turns) {
-    const turnRecord = asRecord(turn)
-    const items = Array.isArray(turnRecord?.items) ? turnRecord.items : []
-    for (const item of items) {
-      const itemRecord = asRecord(item)
-      const type = typeof itemRecord?.type === 'string' ? itemRecord.type : ''
-      if (type === 'agentMessage' && typeof itemRecord?.text === 'string' && itemRecord.text.trim().length > 0) {
-        parts.push(itemRecord.text.trim())
-        continue
-      }
-      if (type === 'userMessage') {
-        const content = Array.isArray(itemRecord?.content) ? itemRecord.content : []
-        for (const block of content) {
-          const blockRecord = asRecord(block)
-          if (blockRecord?.type === 'text' && typeof blockRecord.text === 'string' && blockRecord.text.trim().length > 0) {
-            parts.push(blockRecord.text.trim())
-          }
-        }
-        continue
-      }
-      if (type === 'commandExecution') {
-        const command = typeof itemRecord?.command === 'string' ? itemRecord.command.trim() : ''
-        const output = typeof itemRecord?.aggregatedOutput === 'string' ? itemRecord.aggregatedOutput.trim() : ''
-        if (command) parts.push(command)
-        if (output) parts.push(output)
-      }
-    }
-  }
-
-  return parts.join('\n').trim()
-}
-
 function readNonEmptyString(value: unknown): string {
   return typeof value === 'string' && value.trim().length > 0 ? value : ''
 }
@@ -2443,6 +1509,7 @@ export async function callRpcWithArchiveRecovery(
     // Tell clients this is a read-only fallback, not a successful resume.
     if (method === 'thread/resume' && threadId
       && /thread .+ already has an active writer/iu.test(getErrorMessage(error, ''))) {
+      console.warn('[codex-rpc] thread/resume blocked (thread_writer_conflict)')
       const history = await appServer.rpc('thread/read', { threadId, includeTurns: true })
       return { ...asRecord(history), webReadOnlyReason: 'thread_writer_conflict' }
     }
@@ -2626,617 +1693,6 @@ function readBoolean(value: unknown): boolean {
 
 function readNumber(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0
-}
-
-function countRecoveredContentLines(value: string): number {
-  if (!value) return 0
-  const normalized = value.replace(/\r\n/g, '\n')
-  const trimmed = normalized.endsWith('\n') ? normalized.slice(0, -1) : normalized
-  if (!trimmed) return 0
-  return trimmed.split('\n').length
-}
-
-function countRecoveredPatchLines(value: string): { addedLineCount: number; removedLineCount: number } {
-  let addedLineCount = 0
-  let removedLineCount = 0
-
-  for (const line of value.replace(/\r\n/g, '\n').split('\n')) {
-    if (!line) continue
-    if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('@@')) continue
-    if (line.startsWith('+')) {
-      addedLineCount += 1
-      continue
-    }
-    if (line.startsWith('-')) {
-      removedLineCount += 1
-    }
-  }
-
-  return { addedLineCount, removedLineCount }
-}
-
-function mergeRecoveredDiff(first: string, second: string): string {
-  if (!first) return second
-  if (!second || first === second) return first
-  return `${first}\n${second}`.trim()
-}
-
-function mergeRecoveredFileChange(first: SessionRecoveredFileChange, second: SessionRecoveredFileChange): SessionRecoveredFileChange {
-  const operation = first.operation === 'add' || second.operation === 'add'
-    ? 'add'
-    : first.operation === 'delete' || second.operation === 'delete'
-      ? 'delete'
-      : 'update'
-
-  return {
-    path: second.path || first.path,
-    operation,
-    movedToPath: second.movedToPath ?? first.movedToPath ?? null,
-    diff: mergeRecoveredDiff(first.diff, second.diff),
-    addedLineCount: first.addedLineCount + second.addedLineCount,
-    removedLineCount: first.removedLineCount + second.removedLineCount,
-  }
-}
-
-function isApplyPatchSectionBoundary(value: string): boolean {
-  return value.startsWith('*** Update File: ')
-    || value.startsWith('*** Add File: ')
-    || value.startsWith('*** Delete File: ')
-    || value === '*** End Patch'
-}
-
-function parseApplyPatchInput(input: string): SessionRecoveredFileChange[] {
-  const normalized = input.replace(/\r\n/g, '\n')
-  const lines = normalized.split('\n')
-  const changes: SessionRecoveredFileChange[] = []
-
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index] ?? ''
-
-    if (line.startsWith('*** Add File: ')) {
-      const path = line.slice('*** Add File: '.length).trim()
-      const contentLines: string[] = []
-      for (index += 1; index < lines.length; index += 1) {
-        const nextLine = lines[index] ?? ''
-        if (isApplyPatchSectionBoundary(nextLine)) {
-          index -= 1
-          break
-        }
-        contentLines.push(nextLine.startsWith('+') ? nextLine.slice(1) : nextLine)
-      }
-      const diff = contentLines.join('\n').trimEnd()
-      if (path) {
-        changes.push({
-          path,
-          operation: 'add',
-          movedToPath: null,
-          diff,
-          addedLineCount: countRecoveredContentLines(diff),
-          removedLineCount: 0,
-        })
-      }
-      continue
-    }
-
-    if (line.startsWith('*** Delete File: ')) {
-      const path = line.slice('*** Delete File: '.length).trim()
-      if (path) {
-        changes.push({
-          path,
-          operation: 'delete',
-          movedToPath: null,
-          diff: '',
-          addedLineCount: 0,
-          removedLineCount: 0,
-        })
-      }
-      continue
-    }
-
-    if (line.startsWith('*** Update File: ')) {
-      const path = line.slice('*** Update File: '.length).trim()
-      let movedToPath: string | null = null
-      const diffLines: string[] = []
-
-      for (index += 1; index < lines.length; index += 1) {
-        const nextLine = lines[index] ?? ''
-        if (nextLine.startsWith('*** Move to: ')) {
-          const moved = nextLine.slice('*** Move to: '.length).trim()
-          movedToPath = moved || null
-          continue
-        }
-        if (isApplyPatchSectionBoundary(nextLine)) {
-          index -= 1
-          break
-        }
-        diffLines.push(nextLine)
-      }
-
-      const diff = diffLines.join('\n').trimEnd()
-      const counts = countRecoveredPatchLines(diff)
-      if (path) {
-        changes.push({
-          path,
-          operation: 'update',
-          movedToPath,
-          diff,
-          ...counts,
-        })
-      }
-    }
-  }
-
-  return changes
-}
-
-function buildSessionFileChangeFallback(threadReadPayload: unknown, sessionLogRaw: string): SessionRecoveredTurnFileChanges[] {
-  const payload = asRecord(threadReadPayload)
-  const thread = asRecord(payload?.thread)
-  const turns = Array.isArray(thread?.turns) ? thread.turns : []
-  const turnIndexById = new Map<string, number>()
-
-  for (let turnIndex = 0; turnIndex < turns.length; turnIndex += 1) {
-    const turnRecord = asRecord(turns[turnIndex])
-    const turnId = readNonEmptyString(turnRecord?.id)
-    if (turnId) {
-      turnIndexById.set(turnId, turnIndex)
-    }
-  }
-
-  const collectedByTurnId = new Map<string, SessionRecoveredFileChange[]>()
-  let currentTurnId = ''
-
-  for (const line of sessionLogRaw.split('\n')) {
-    if (!line.trim()) continue
-    let row: Record<string, unknown> | null = null
-    try {
-      row = JSON.parse(line) as Record<string, unknown>
-    } catch {
-      continue
-    }
-
-    if (row.type === 'turn_context') {
-      const payloadRecord = asRecord(row.payload)
-      currentTurnId = readNonEmptyString(payloadRecord?.turn_id) || currentTurnId
-      continue
-    }
-
-    if (row.type !== 'response_item' || !currentTurnId || !turnIndexById.has(currentTurnId)) {
-      continue
-    }
-
-    const payloadRecord = asRecord(row.payload)
-    if (
-      payloadRecord?.type !== 'custom_tool_call'
-      || payloadRecord.name !== 'apply_patch'
-      || payloadRecord.status !== 'completed'
-    ) {
-      continue
-    }
-
-    const input = readNonEmptyString(payloadRecord.input)
-    if (!input) continue
-
-    const parsedChanges = parseApplyPatchInput(input)
-    if (parsedChanges.length === 0) continue
-
-    const previous = collectedByTurnId.get(currentTurnId) ?? []
-    previous.push(...parsedChanges)
-    collectedByTurnId.set(currentTurnId, previous)
-  }
-
-  const recovered: SessionRecoveredTurnFileChanges[] = []
-  for (const [turnId, fileChanges] of collectedByTurnId.entries()) {
-    const turnIndex = turnIndexById.get(turnId)
-    if (typeof turnIndex !== 'number' || fileChanges.length === 0) continue
-
-    const mergedByPath = new Map<string, SessionRecoveredFileChange>()
-    for (const fileChange of fileChanges) {
-      const key = `${fileChange.path}\u0000${fileChange.movedToPath ?? ''}`
-      const previous = mergedByPath.get(key)
-      mergedByPath.set(key, previous ? mergeRecoveredFileChange(previous, fileChange) : { ...fileChange })
-    }
-
-    recovered.push({
-      turnId,
-      turnIndex,
-      fileChanges: Array.from(mergedByPath.values()),
-    })
-  }
-
-  return recovered.sort((first, second) => first.turnIndex - second.turnIndex)
-}
-
-type SessionRecoveredCommand = {
-  id: string
-  type: 'commandExecution'
-  command: string
-  cwd: string | null
-  status: 'completed' | 'failed'
-  aggregatedOutput: string
-  exitCode: number | null
-  durationMs: number | null
-}
-
-function parseExecCommandOutput(output: string): { exitCode: number | null; wallTime: number | null; cleanOutput: string } {
-  let exitCode: number | null = null
-  let wallTime: number | null = null
-  const outputLines: string[] = []
-  let pastHeader = false
-
-  for (const line of output.split('\n')) {
-    if (!pastHeader) {
-      const exitMatch = line.match(/^Process exited with code (\d+)/)
-      if (exitMatch) {
-        exitCode = Number.parseInt(exitMatch[1]!, 10)
-        continue
-      }
-      const wallMatch = line.match(/^Wall time:\s+([\d.]+)\s+seconds/)
-      if (wallMatch) {
-        wallTime = Math.round(Number.parseFloat(wallMatch[1]!) * 1000)
-        continue
-      }
-      if (line.startsWith('Command:') || line.startsWith('Chunk ID:') || line.startsWith('Original token count:')) {
-        continue
-      }
-      if (line === 'Output:') {
-        pastHeader = true
-        continue
-      }
-    }
-    outputLines.push(line)
-  }
-
-  return { exitCode, wallTime, cleanOutput: outputLines.join('\n').trimEnd() }
-}
-
-type SessionRecoveredFileChangeItem = {
-  id: string
-  type: 'fileChange'
-  status: 'completed'
-  changes: Record<string, unknown>[]
-}
-
-type SessionItemSlot = {
-  type: 'agentMessage' | 'commandExecution' | 'fileChange'
-  command?: SessionRecoveredCommand
-  fileChange?: SessionRecoveredFileChangeItem
-}
-
-function buildSessionItemOrder(sessionLogRaw: string, turnIds: Set<string>): Map<string, SessionItemSlot[]> {
-  let currentTurnId = ''
-  const orderByTurnId = new Map<string, SessionItemSlot[]>()
-  const callIdToCommand = new Map<string, SessionRecoveredCommand>()
-
-  for (const line of sessionLogRaw.split('\n')) {
-    if (!line.trim()) continue
-    let row: Record<string, unknown> | null = null
-    try {
-      row = JSON.parse(line) as Record<string, unknown>
-    } catch {
-      continue
-    }
-
-    if (row.type === 'turn_context') {
-      const p = asRecord(row.payload)
-      currentTurnId = readNonEmptyString(p?.turn_id) || currentTurnId
-      continue
-    }
-    if (row.type === 'event_msg') {
-      const p = asRecord(row.payload)
-      if (p?.type === 'task_started') {
-        currentTurnId = readNonEmptyString(p.turn_id) || currentTurnId
-      }
-      continue
-    }
-
-    if (row.type !== 'response_item' || !currentTurnId || !turnIds.has(currentTurnId)) continue
-    const payload = asRecord(row.payload)
-    if (!payload) continue
-
-    let slots = orderByTurnId.get(currentTurnId)
-    if (!slots) {
-      slots = []
-      orderByTurnId.set(currentTurnId, slots)
-    }
-
-    if (payload.type === 'message' && payload.role === 'assistant') {
-      slots.push({ type: 'agentMessage' })
-      continue
-    }
-
-    if (payload.type === 'function_call' && payload.name === 'exec_command') {
-      const callId = readNonEmptyString(payload.call_id)
-      if (!callId) continue
-      let cmd = ''
-      try {
-        const args = JSON.parse(payload.arguments as string) as Record<string, unknown>
-        cmd = typeof args.cmd === 'string' ? args.cmd : ''
-      } catch { /* empty */ }
-      const command: SessionRecoveredCommand = {
-        id: `session-cmd-${callId}`,
-        type: 'commandExecution',
-        command: cmd,
-        cwd: null,
-        status: 'completed',
-        aggregatedOutput: '',
-        exitCode: null,
-        durationMs: null,
-      }
-      callIdToCommand.set(callId, command)
-      slots.push({ type: 'commandExecution', command })
-      continue
-    }
-
-    if (payload.type === 'function_call_output') {
-      const callId = readNonEmptyString(payload.call_id)
-      if (!callId) continue
-      const existing = callIdToCommand.get(callId)
-      if (!existing) continue
-      const rawOutput = typeof payload.output === 'string' ? payload.output : ''
-      const parsed = parseExecCommandOutput(rawOutput)
-      existing.aggregatedOutput = parsed.cleanOutput
-      existing.exitCode = parsed.exitCode
-      existing.durationMs = parsed.wallTime
-      existing.status = parsed.exitCode === 0 || parsed.exitCode === null ? 'completed' : 'failed'
-    }
-
-    if (payload.type === 'custom_tool_call' && payload.name === 'apply_patch' && payload.status === 'completed') {
-      const input = typeof payload.input === 'string' ? payload.input : ''
-      const callId = readNonEmptyString(payload.call_id)
-      if (!input || !callId) continue
-      const parsedChanges = parseApplyPatchInput(input)
-      if (parsedChanges.length === 0) continue
-      const fcItem: SessionRecoveredFileChangeItem = {
-        id: `session-fc-${callId}`,
-        type: 'fileChange',
-        status: 'completed',
-        changes: parsedChanges.map((fc) => ({
-          ...fc,
-          kind: { type: fc.operation, ...(fc.movedToPath ? { move_path: fc.movedToPath } : {}) },
-        })),
-      }
-      slots.push({ type: 'fileChange', fileChange: fcItem })
-    }
-  }
-
-  return orderByTurnId
-}
-
-function extractFilePathsFromCommand(cmd: string, cwd: string): string[] {
-  const paths: string[] = []
-  const absPathPattern = /(?:^|\s|>>|>|<)(\/?(?:Users|home|tmp|var|etc|root)\/[^\s;|&><"']+)/g
-  let match: RegExpExecArray | null
-  while ((match = absPathPattern.exec(cmd)) !== null) {
-    const p = match[1]?.trim()
-    if (p && !p.endsWith('/') && !p.startsWith('-')) paths.push(p)
-  }
-
-  const redirectPattern = /(?:>>?|cat\s*>\s*)([^\s;|&><"']+)/g
-  while ((match = redirectPattern.exec(cmd)) !== null) {
-    const p = match[1]?.trim()
-    if (p && !p.startsWith('-') && !p.startsWith('/dev/')) {
-      paths.push(isAbsolute(p) ? p : join(cwd, p))
-    }
-  }
-
-  return [...new Set(paths)]
-}
-
-type CollectedTurnFileInfo = {
-  patchInputs: { callId: string; input: string }[]
-  commandFilePaths: string[]
-}
-
-function collectFileChangesForTurns(
-  sessionLogRaw: string,
-  turnIdsToRevert: Set<string>,
-  cwd: string,
-): Map<string, CollectedTurnFileInfo> {
-  let currentTurnId = ''
-  const infoByTurnId = new Map<string, CollectedTurnFileInfo>()
-
-  for (const line of sessionLogRaw.split('\n')) {
-    if (!line.trim()) continue
-    let row: Record<string, unknown> | null = null
-    try {
-      row = JSON.parse(line) as Record<string, unknown>
-    } catch {
-      continue
-    }
-
-    if (row.type === 'turn_context') {
-      const p = asRecord(row.payload)
-      currentTurnId = readNonEmptyString(p?.turn_id) || currentTurnId
-      continue
-    }
-    if (row.type === 'event_msg') {
-      const p = asRecord(row.payload)
-      if (p?.type === 'task_started') {
-        currentTurnId = readNonEmptyString(p.turn_id) || currentTurnId
-      }
-      continue
-    }
-
-    if (row.type !== 'response_item' || !currentTurnId || !turnIdsToRevert.has(currentTurnId)) continue
-    const payload = asRecord(row.payload)
-    if (!payload) continue
-
-    let info = infoByTurnId.get(currentTurnId)
-    if (!info) {
-      info = { patchInputs: [], commandFilePaths: [] }
-      infoByTurnId.set(currentTurnId, info)
-    }
-
-    if (payload.type === 'custom_tool_call' && payload.name === 'apply_patch' && payload.status === 'completed') {
-      const input = typeof payload.input === 'string' ? payload.input : ''
-      const callId = readNonEmptyString(payload.call_id)
-      if (input && callId) {
-        info.patchInputs.push({ callId, input })
-      }
-    }
-
-    if (payload.type === 'function_call' && payload.name === 'exec_command') {
-      let cmd = ''
-      try {
-        const args = JSON.parse(payload.arguments as string) as Record<string, unknown>
-        cmd = typeof args.cmd === 'string' ? args.cmd : ''
-      } catch { /* empty */ }
-      if (cmd) {
-        const extracted = extractFilePathsFromCommand(cmd, cwd)
-        for (const p of extracted) {
-          if (!info.commandFilePaths.includes(p)) info.commandFilePaths.push(p)
-        }
-      }
-    }
-  }
-
-  return infoByTurnId
-}
-
-function reverseV4aDiff(fileContent: string, diffText: string): string | null {
-  const fileLines = fileContent.split('\n')
-  const rawDiffLines = diffText.split('\n')
-  while (rawDiffLines.length > 0 && rawDiffLines[rawDiffLines.length - 1]?.trim() === '') rawDiffLines.pop()
-  const diffLines = rawDiffLines
-  const result = [...fileLines]
-
-  type DiffEntry = { type: 'context' | 'add' | 'remove'; text: string }
-  const hunks: DiffEntry[][] = []
-  let currentHunk: DiffEntry[] | null = null
-
-  for (const dl of diffLines) {
-    if (dl.startsWith('@@')) {
-      if (currentHunk) hunks.push(currentHunk)
-      currentHunk = []
-      continue
-    }
-    if (!currentHunk) continue
-    if (dl.startsWith('+')) {
-      currentHunk.push({ type: 'add', text: dl.slice(1) })
-    } else if (dl.startsWith('-')) {
-      currentHunk.push({ type: 'remove', text: dl.slice(1) })
-    } else if (dl.startsWith(' ')) {
-      currentHunk.push({ type: 'context', text: dl.slice(1) })
-    } else {
-      currentHunk.push({ type: 'context', text: dl })
-    }
-  }
-  if (currentHunk) hunks.push(currentHunk)
-
-  for (let hi = hunks.length - 1; hi >= 0; hi--) {
-    const hunk = hunks[hi]!
-    const expectedSequence = hunk
-      .filter((e) => e.type === 'context' || e.type === 'add')
-      .map((e) => e.text)
-
-    if (expectedSequence.length === 0) continue
-
-    let seqStart = -1
-    outer: for (let ri = result.length - expectedSequence.length; ri >= 0; ri--) {
-      for (let si = 0; si < expectedSequence.length; si++) {
-        if (result[ri + si] !== expectedSequence[si]) continue outer
-      }
-      seqStart = ri
-      break
-    }
-
-    if (seqStart < 0) return null
-
-    const newLines: string[] = []
-    let seqIdx = 0
-    for (const entry of hunk) {
-      if (entry.type === 'context') {
-        newLines.push(result[seqStart + seqIdx]!)
-        seqIdx++
-      } else if (entry.type === 'add') {
-        seqIdx++
-      } else if (entry.type === 'remove') {
-        newLines.push(entry.text)
-      }
-    }
-
-    result.splice(seqStart, expectedSequence.length, ...newLines)
-  }
-
-  return result.join('\n')
-}
-
-function applyV4aDiff(fileContent: string, diffText: string): string | null {
-  const fileLines = fileContent === '' ? [] : fileContent.split('\n')
-  const rawDiffLines = diffText.split('\n')
-  while (rawDiffLines.length > 0 && rawDiffLines[rawDiffLines.length - 1]?.trim() === '') rawDiffLines.pop()
-  const result = [...fileLines]
-
-  type DiffEntry = { type: 'context' | 'add' | 'remove'; text: string }
-  type DiffHunk = { oldStart: number; entries: DiffEntry[] }
-  const hunks: DiffHunk[] = []
-  let currentHunk: DiffHunk | null = null
-
-  for (const dl of rawDiffLines) {
-    const hunkMatch = dl.match(/^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/u)
-    if (hunkMatch) {
-      if (currentHunk) hunks.push(currentHunk)
-      currentHunk = { oldStart: Math.max(Number(hunkMatch[1] ?? '1') - 1, 0), entries: [] }
-      continue
-    }
-    if (!currentHunk) continue
-    if (dl.startsWith('+')) {
-      currentHunk.entries.push({ type: 'add', text: dl.slice(1) })
-    } else if (dl.startsWith('-')) {
-      currentHunk.entries.push({ type: 'remove', text: dl.slice(1) })
-    } else if (dl.startsWith(' ')) {
-      currentHunk.entries.push({ type: 'context', text: dl.slice(1) })
-    } else {
-      currentHunk.entries.push({ type: 'context', text: dl })
-    }
-  }
-  if (currentHunk) hunks.push(currentHunk)
-
-  for (const hunk of hunks) {
-    const expectedSequence = hunk.entries
-      .filter((e) => e.type === 'context' || e.type === 'remove')
-      .map((e) => e.text)
-
-    let seqStart = -1
-    if (expectedSequence.length === 0) {
-      seqStart = Math.min(hunk.oldStart, result.length)
-    } else {
-      const maxStart = result.length - expectedSequence.length
-      if (maxStart < 0) return null
-      const preferredStart = Math.min(hunk.oldStart, Math.max(maxStart, 0))
-      const candidateStarts = [
-        ...Array.from({ length: maxStart + 1 }, (_, index) => preferredStart + index).filter((value) => value <= maxStart),
-        ...Array.from({ length: preferredStart }, (_, index) => preferredStart - index - 1),
-      ]
-      outer: for (const ri of candidateStarts) {
-        for (let si = 0; si < expectedSequence.length; si++) {
-          if (result[ri + si] !== expectedSequence[si]) continue outer
-        }
-        seqStart = ri
-        break
-      }
-    }
-
-    if (seqStart < 0) return null
-
-    const newLines: string[] = []
-    let seqIdx = 0
-    for (const entry of hunk.entries) {
-      if (entry.type === 'context') {
-        newLines.push(result[seqStart + seqIdx]!)
-        seqIdx++
-      } else if (entry.type === 'remove') {
-        seqIdx++
-      } else if (entry.type === 'add') {
-        newLines.push(entry.text)
-      }
-    }
-
-    result.splice(seqStart, expectedSequence.length, ...newLines)
-  }
-
-  return result.join('\n')
 }
 
 async function applyTurnFileChanges(
@@ -3470,122 +1926,6 @@ async function revertTurnFileChanges(
   }
 
   return { reverted, errors, revertedPatchIds }
-}
-
-function mergeSessionCommandsIntoTurns(turns: unknown[], sessionLogRaw: string): unknown[] {
-  const turnIds = new Set<string>()
-  for (const turn of turns) {
-    const turnRecord = asRecord(turn)
-    const turnId = readNonEmptyString(turnRecord?.id)
-    if (turnId) turnIds.add(turnId)
-  }
-
-  if (turnIds.size === 0) return turns
-
-  const orderByTurnId = buildSessionItemOrder(sessionLogRaw, turnIds)
-  if (orderByTurnId.size === 0) return turns
-
-  return turns.map((turn) => {
-    const turnRecord = asRecord(turn)
-    if (!turnRecord) return turn
-    const turnId = readNonEmptyString(turnRecord.id)
-    if (!turnId) return turn
-
-    const slots = orderByTurnId.get(turnId)
-    if (!slots || slots.length === 0) return turn
-
-    const existingItems = Array.isArray(turnRecord.items) ? (turnRecord.items as Record<string, unknown>[]) : []
-    const alreadyHasRecoveredItems = existingItems.some((it) => it.type === 'commandExecution' || it.type === 'fileChange')
-    if (alreadyHasRecoveredItems) return turn
-
-    const agentMessages = existingItems.filter((it) => it.type === 'agentMessage')
-    const nonAgentNonUserItems = existingItems.filter((it) => it.type !== 'agentMessage' && it.type !== 'userMessage')
-    const userMessages = existingItems.filter((it) => it.type === 'userMessage')
-
-    let agentIdx = 0
-    const interleaved: Record<string, unknown>[] = [...userMessages]
-
-    for (const slot of slots) {
-      if (slot.type === 'agentMessage') {
-        if (agentIdx < agentMessages.length) {
-          interleaved.push(agentMessages[agentIdx]!)
-          agentIdx++
-        }
-      } else if (slot.type === 'commandExecution' && slot.command) {
-        interleaved.push(slot.command as unknown as Record<string, unknown>)
-      } else if (slot.type === 'fileChange' && slot.fileChange) {
-        interleaved.push(slot.fileChange as unknown as Record<string, unknown>)
-      }
-    }
-
-    while (agentIdx < agentMessages.length) {
-      interleaved.push(agentMessages[agentIdx]!)
-      agentIdx++
-    }
-
-    interleaved.push(...nonAgentNonUserItems)
-
-    return {
-      ...turnRecord,
-      items: interleaved,
-    }
-  })
-}
-
-function isExactPhraseMatch(query: string, doc: ThreadSearchDocument): boolean {
-  const q = query.trim().toLowerCase()
-  if (!q) return false
-  return (
-    doc.title.toLowerCase().includes(q) ||
-    doc.preview.toLowerCase().includes(q) ||
-    doc.messageText.toLowerCase().includes(q)
-  )
-}
-
-function scoreFileCandidate(path: string, query: string): number {
-  if (!query) return 0
-  const lowerPath = path.toLowerCase()
-  const lowerQuery = query.toLowerCase()
-  const baseName = lowerPath.slice(lowerPath.lastIndexOf('/') + 1)
-  if (baseName === lowerQuery) return 0
-  if (baseName.startsWith(lowerQuery)) return 1
-  if (baseName.includes(lowerQuery)) return 2
-  if (lowerPath.includes(`/${lowerQuery}`)) return 3
-  if (lowerPath.includes(lowerQuery)) return 4
-  return 10
-}
-
-async function listFilesWithRipgrep(cwd: string): Promise<string[]> {
-  return await new Promise<string[]>((resolve, reject) => {
-    const ripgrepCommand = resolveRipgrepCommand()
-    if (!ripgrepCommand) {
-      reject(new Error('ripgrep (rg) is not available'))
-      return
-    }
-
-    const proc = spawn(ripgrepCommand, ['--files', '--hidden', '-g', '!.git', '-g', '!node_modules'], {
-      cwd,
-      env: process.env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    let stdout = ''
-    let stderr = ''
-    proc.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString() })
-    proc.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString() })
-    proc.on('error', reject)
-    proc.on('close', (code) => {
-      if (code === 0) {
-        const rows = stdout
-          .split(/\r?\n/)
-          .map((line) => line.trim())
-          .filter(Boolean)
-        resolve(rows)
-        return
-      }
-      const details = [stderr.trim(), stdout.trim()].filter(Boolean).join('\n')
-      reject(new Error(details || 'rg --files failed'))
-    })
-  })
 }
 
 function getCodexHomeDir(): string {
@@ -5342,18 +3682,7 @@ export async function canonicalizeThreadListResponseForRead(
 }
 
 export async function readWorkspaceRootsState(client?: ProjectClient): Promise<WorkspaceRootsState> {
-  const statePath = getCodexGlobalStatePath()
-  let payload: Record<string, unknown> = {}
-
-  try {
-    const raw = await readFile(statePath, 'utf8')
-    const parsed = JSON.parse(raw) as unknown
-    payload = asRecord(parsed) ?? {}
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-    payload = {}
-  }
-
+  const payload = await readDesktopProjectState(getCodexHomeDir())
   const metadata = readDesktopProjectMetadata(payload)
   if (client && metadata.localProjects) {
     try {
@@ -5380,28 +3709,27 @@ export async function readWorkspaceRootsState(client?: ProjectClient): Promise<W
 
 export async function writeWorkspaceRootsState(nextState: WorkspaceRootsState): Promise<void> {
   const state = await canonicalizeWorkspaceRootsState(nextState)
-  const statePath = getCodexGlobalStatePath()
-  await updateJsonState(statePath, async payload => {
-  payload['electron-saved-workspace-roots'] = normalizeStringArray(state.order)
-  payload['electron-workspace-root-labels'] = normalizeStringRecord(state.labels)
-  payload['active-workspace-roots'] = normalizeStringArray(state.active)
-  payload['project-order'] = normalizeStringArray(state.projectOrder)
+  await updateDesktopProjectState(getCodexHomeDir(), payload => {
+    payload['electron-saved-workspace-roots'] = normalizeStringArray(state.order)
+    payload['electron-workspace-root-labels'] = normalizeStringRecord(state.labels)
+    payload['active-workspace-roots'] = normalizeStringArray(state.active)
+    payload['project-order'] = normalizeStringArray(state.projectOrder)
 
-  // Project imports from the web must also exist in the desktop's new project store.
-  if (readDesktopProjectMetadata(payload).localProjects !== undefined) {
-    const projects = { ...(asRecord(payload['local-projects']) ?? {}) }
-    const knownRoots = new Set(readDesktopProjectMetadata(payload).localProjects?.flatMap((project) => project.rootPaths.map(normalizePathForComparison)))
-    for (const path of state.order) {
-      if (knownRoots.has(normalizePathForComparison(path))) continue
-      const id = randomUUID()
-      const now = Date.now()
-      projects[id] = { id, name: state.labels[path] || basename(path), rootPaths: [path], createdAt: now, updatedAt: now }
-      knownRoots.add(normalizePathForComparison(path))
-      payload['project-order'] = prependUniqueString(id, normalizeStringArray(payload['project-order']))
+    const localProjects = readDesktopProjectMetadata(payload).localProjects
+    if (localProjects) {
+      const projects = { ...(asRecord(payload['local-projects']) ?? {}) }
+      const knownRoots = new Set(localProjects.flatMap(project => project.rootPaths.map(normalizePathForComparison)))
+      for (const path of state.order) {
+        if (knownRoots.has(normalizePathForComparison(path))) continue
+        const id = randomUUID()
+        const now = Date.now()
+        projects[id] = { id, name: state.labels[path] || basename(path), rootPaths: [path], createdAt: now, updatedAt: now }
+        knownRoots.add(normalizePathForComparison(path))
+        payload['project-order'] = prependUniqueString(id, normalizeStringArray(payload['project-order']))
+      }
+      payload['local-projects'] = projects
     }
-    payload['local-projects'] = projects
-  }
-
+    return payload
   })
 }
 
@@ -5660,6 +3988,8 @@ const MERGEABLE_ITEM_TYPES = new Set([
 ])
 
 class AppServerProcess {
+  constructor(private readonly control?: ConversationControl) {}
+  private generation = ''
   private process: ChildProcessWithoutNullStreams | null = null
   private initialized = false
   private initializePromise: Promise<void> | null = null
@@ -5679,7 +4009,68 @@ class AppServerProcess {
   private hostAuthError = ''
   private activeConfigSignature = ''
   private readonly writerLifecycle = new ThreadWriterLifecycle()
-  private readonly desktopBridge = new DesktopThreadBridge(event => this.emitNotification(event))
+  private readonly idleResumeTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly releaseTracker = new WriterReleaseTracker((threadId, state) => this.emitNotification({ method: 'web/thread/writerReleaseState', params: { threadId, state } }))
+  private readonly desktopBridge = new DesktopThreadBridge(event => {
+    const threadId = this.extractThreadIdFromParams(event.params)
+    this.recordLocalIdsFromNotification(event)
+    this.emitNotification({ ...event, params: { ...asRecord(event.params), executionSource: 'desktop', webConnectionId: this.desktopBridge.connectionId(threadId) } })
+  })
+  private readonly sessionSyncWatcher = new SessionSyncWatcher({
+    getCodexHomeDir: () => getCodexHomeDir(),
+    onNotification: (notification) => {
+      const threadId = this.extractThreadIdFromParams(notification.params)
+      if (threadId && (this.desktopBridge.has(threadId) || this.isLocalWebTurnActive(threadId))) {
+        return
+      }
+      this.emitNotification({
+        ...notification,
+        params: {
+          ...notification.params,
+          executionSource: 'desktop',
+          desktopSyncOnly: true,
+        },
+      })
+    },
+    onThreadChanged: (threadId) => {
+      this.clearCachesForExternalUpdate(threadId)
+    },
+    shouldSuppressThread: (threadId) => {
+      return this.desktopBridge.has(threadId) || this.isLocalWebTurnActive(threadId)
+    },
+  })
+  private isLocalWebTurnActive(threadId: string): boolean {
+    if (!this.control || !threadId) return false
+    const state = this.control.runtime(threadId)
+    return ['running', 'approval'].includes(state.activity) && Boolean(this.generation) && state.connectionId === this.generation
+  }
+  private clearCachesForExternalUpdate(threadId: string): void {
+    if (!threadId) return
+    this.lastThreadReadSnapshotByThreadId.delete(threadId)
+    this.threadTurnPageReadCacheByThreadId.delete(threadId)
+    this.invalidateLiveStateCache(threadId)
+  }
+  private recordLocalIdsFromNotification(notification: { method: string; params: unknown }): void {
+    const params = asRecord(notification.params)
+    if (!params) return
+    const turn = asRecord(params.turn)
+    const turnId = readNonEmptyString(turn?.id ?? params.turnId ?? params.turn_id)
+    if (turnId) this.sessionSyncWatcher.markLocalEvent('turn', turnId)
+    const item = asRecord(params.item)
+    const itemId = readNonEmptyString(item?.id ?? params.itemId ?? params.item_id)
+    if (itemId) this.sessionSyncWatcher.markLocalEvent('item', itemId)
+  }
+  acquireSessionSyncSubscriber(): () => void {
+    return this.sessionSyncWatcher.acquireSubscriber()
+  }
+  pollSessionSyncOnce(): Promise<void> {
+    return this.sessionSyncWatcher.pollOnce()
+  }
+  connectionId(threadId: string): string | null { return this.desktopBridge.has(threadId) ? this.desktopBridge.connectionId(threadId) : this.process ? this.generation : null }
+  stopTurn(target: StopTarget, state: () => ReturnType<ConversationControl['runtime']>) {
+    // Automatic teardown must wait until the final stop read has completed.
+    return this.writerLifecycle.run(target.threadId, () => stopConfirmedTurn(target, this, state))
+  }
 
 
   private getCodexCommand(): string {
@@ -5724,6 +4115,10 @@ class AppServerProcess {
       : undefined
     const proc = spawn(invocation.command, invocation.args, { stdio: ['pipe', 'pipe', 'pipe'], ...(spawnEnv ? { env: spawnEnv } : {}) })
     this.process = proc
+    const reconnecting = Boolean(this.generation)
+    this.generation = randomUUID()
+    this.releaseTracker.reset()
+    this.emitNotification({ method: 'web/host/changed', params: { resetQueues: reconnecting } })
 
     const failPending = (error: Error) => {
       if (this.process !== proc) return
@@ -5737,6 +4132,7 @@ class AppServerProcess {
     proc.stdin.on('error', failPending)
     proc.stdout.setEncoding('utf8')
     proc.stdout.on('data', (chunk: string) => {
+      if (this.process !== proc) return
       this.readBuffer += chunk
 
       let lineEnd = this.readBuffer.indexOf('\n')
@@ -5773,6 +4169,8 @@ class AppServerProcess {
       this.initialized = false
       this.initializePromise = null
       this.readBuffer = ''
+      this.releaseTracker.reset()
+      this.emitNotification({ method: 'web/host/changed', params: { resetQueues: true } })
     })
   }
 
@@ -5807,10 +4205,12 @@ class AppServerProcess {
     }
 
     if (typeof message.method === 'string' && typeof message.id !== 'number') {
-      this.emitNotification({
+      const localNotification = {
         method: message.method,
         params: message.params ?? null,
-      })
+      }
+      this.recordLocalIdsFromNotification(localNotification)
+      this.emitNotification(localNotification)
       return
     }
 
@@ -5821,10 +4221,34 @@ class AppServerProcess {
   }
 
   private emitNotification(notification: { method: string; params: unknown }): void {
+    const params = asRecord(notification.params) ?? {}
+    const isRolloutObserverSync = params.desktopSyncOnly === true
+    notification = {
+      ...notification,
+      params: {
+        ...params,
+        webConnectionId: 'webConnectionId' in params
+          ? params.webConnectionId
+          : (isRolloutObserverSync ? null : this.generation),
+      },
+    }
+    if (notification.method === 'turn/completed' && this.control && this.extractThreadIdFromParams(params)) {
+      const threadId = this.extractThreadIdFromParams(params)
+      const state = this.control.runtime(threadId)
+      if (isRolloutObserverSync) {
+        if (this.isLocalWebTurnActive(threadId)) return
+      } else if (params.executionSource === 'desktop') {
+        if (['running', 'approval'].includes(state.activity) && Boolean(this.generation) && state.connectionId === this.generation && (!state.turnId || state.turnId !== asRecord(params.turn)?.id)) return
+      } else if (state.connectionId !== asRecord(notification.params)?.webConnectionId || state.turnId && state.turnId !== asRecord(params.turn)?.id && ['running', 'approval'].includes(state.activity)) return
+    }
     this.recordStreamEvent(notification)
     this.captureItemFromNotification(notification)
     const nThreadId = this.extractThreadIdFromParams(notification.params)
-    if (nThreadId && notification.method === 'thread/closed') this.clearThreadCaches(nThreadId)
+    if (nThreadId && notification.method === 'thread/closed') {
+      this.cancelIdleResumeRelease(nThreadId)
+      this.releaseTracker.closed(nThreadId, this.generation)
+      this.clearThreadCaches(nThreadId)
+    }
     if (nThreadId) {
       this.invalidateLiveStateCache(nThreadId)
       this.threadTurnPageReadCacheByThreadId.delete(nThreadId)
@@ -5832,7 +4256,8 @@ class AppServerProcess {
     for (const listener of this.notificationListeners) {
       listener(notification)
     }
-    if (notification.method === 'turn/completed' && nThreadId) {
+    if (notification.method === 'turn/completed' && nThreadId && params.executionSource !== 'desktop' && !isRolloutObserverSync) {
+      this.cancelIdleResumeRelease(nThreadId)
       // Completion is not ownership release. Unsubscribe only after confirming
       // this process is idle; serialize with sends and backend queued work.
       void this.releaseIdleWriter(nThreadId).catch(() => undefined)
@@ -6209,20 +4634,29 @@ class AppServerProcess {
       return { released: await this.releaseIdleWriter(threadId) }
     }
     const operation = async () => {
+      if (threadId && ['thread/resume', 'turn/start', 'turn/steer', 'thread/rollback'].includes(method)) this.releaseTracker.invalidate(threadId)
+      if (threadId && this.desktopBridge.has(threadId) && (method.startsWith('turn/') || ['thread/resume', 'thread/archive', 'thread/rollback'].includes(method)) && await this.desktopBridge.attach(threadId)) {
+        return this.desktopBridge.rpc(threadId, method, asRecord(params) ?? {})
+      }
       try {
-        if (threadId && this.desktopBridge.has(threadId) && (method.startsWith('turn/') || ['thread/resume', 'thread/archive', 'thread/rollback'].includes(method))) {
-          return await this.desktopBridge.rpc(threadId, method, asRecord(params) ?? {})
-        }
         const result = await this.call(method, params)
+        if (method === 'thread/resume' && threadId) {
+          const status = asRecord(asRecord(asRecord(result)?.thread)?.status)?.type
+          if (status === 'idle' || status === 'systemError') this.scheduleIdleResumeRelease(threadId)
+        }
         return method === 'thread/read' && threadId ? this.desktopBridge.mergeRead(threadId, result) : result
       } catch (error) {
         if (threadId && (method === 'thread/read' || method === 'thread/resume' && /already has an active writer/iu.test(String(error))) && await this.desktopBridge.attach(threadId)) {
           return this.desktopBridge.snapshot(threadId)
         }
+        if (method === 'turn/start' && threadId && /already has an active writer/iu.test(String(error)) && await this.desktopBridge.attach(threadId)) {
+          // Native rejected before executing. Route once to the confirmed desktop owner.
+          return this.desktopBridge.rpc(threadId, method, asRecord(params) ?? {})
+        }
         // An idle session may have been unloaded after its last turn. This
         // rejection occurs before a turn exists, so one resume is safe.
         if (method !== 'turn/start' || !threadId || !isThreadNotFoundError(error)) throw error
-        try { await this.call('thread/resume', { threadId }) } catch (resumeError) {
+        try { await this.call('thread/resume', { threadId }); this.scheduleIdleResumeRelease(threadId) } catch (resumeError) {
           if (/already has an active writer/iu.test(String(resumeError)) && await this.desktopBridge.attach(threadId)) return this.desktopBridge.rpc(threadId, method, asRecord(params) ?? {})
           throw resumeError
         }
@@ -6235,16 +4669,38 @@ class AppServerProcess {
       : operation()
   }
 
+  private cancelIdleResumeRelease(threadId: string): void {
+    clearTimeout(this.idleResumeTimers.get(threadId))
+    this.idleResumeTimers.delete(threadId)
+  }
+
+  private scheduleIdleResumeRelease(threadId: string): void {
+    this.cancelIdleResumeRelease(threadId)
+    const process = this.process
+    // A tab can go away after resume, before it sends turn/start.
+    const timer = setTimeout(() => {
+      this.idleResumeTimers.delete(threadId)
+      if (this.process === process) void this.releaseIdleWriter(threadId).catch(() => undefined)
+    }, 15_000)
+    timer.unref?.()
+    this.idleResumeTimers.set(threadId, timer)
+  }
+
   private async releaseIdleWriter(threadId: string): Promise<boolean> {
     if (this.desktopBridge.has(threadId)) return false
+    const pending = this.releaseTracker.get(threadId)
+    if (pending?.status === 'pending' && pending.connectionId === this.generation) return false
     const process = this.process
     if (!process || this.stopping) return false
+    let attemptId: string | undefined
     const released = await this.writerLifecycle.releaseIdle(threadId, (method, params) => {
       if (this.process !== process || this.stopping) throw new Error('app-server changed during writer release')
       return this.call(method, params)
-    }, () => watchThreadClosed(threadId, listener => this.onNotification(listener)))
-    if (released) this.emitNotification({ method: 'web/thread/writerReleased', params: { threadId } })
-    return released
+    }, () => {
+      attemptId = this.releaseTracker.begin(threadId, this.generation).attemptId
+      return watchThreadClosed(threadId, listener => this.onNotification(listener))
+    })
+    return released && this.releaseTracker.get(threadId)?.attemptId === attemptId && this.releaseTracker.get(threadId)?.status === 'confirmed'
   }
 
   onNotification(listener: (value: { method: string; params: unknown }) => void): () => void {
@@ -6309,7 +4765,11 @@ class AppServerProcess {
   }
 
   dispose(): void {
+    for (const threadId of this.idleResumeTimers.keys()) this.cancelIdleResumeRelease(threadId)
+    this.releaseTracker.reset()
+    this.emitNotification({ method: 'web/host/changed', params: { resetQueues: true } })
     this.desktopBridge.reset()
+    this.sessionSyncWatcher.dispose()
     this.streamEventsByThreadId.clear()
     this.lastThreadReadSnapshotByThreadId.clear()
     this.threadTurnPageReadCacheByThreadId.clear()
@@ -6361,12 +4821,60 @@ class AppServerProcess {
 
 export class BackendQueueProcessor {
   private readonly processingThreadIds = new Set<string>()
+  private readonly pausedThreadIds = new Set<string>()
   private readonly queueDrainTimersByThreadId = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly queueDrainDueAtByThreadId = new Map<string, number>()
   private readonly unsubscribe: () => void
 
   private readonly origins = new Map<string, { client: ControlClient; proof: ControlProof }>()
-  authorize(threadId: string, client: ControlClient, proof: ControlProof) { this.origins.set(threadId, { client, proof }) }
+  authorize(threadId: string, client: ControlClient, proof: ControlProof) {
+    this.pausedThreadIds.delete(threadId); this.origins.set(threadId, { client, proof })
+    this.control?.queue(threadId, { paused: false, reason: '', pendingMessageId: null })
+  }
+  pauseAll() { for (const threadId of [...this.origins.keys()]) this.pauseThreadQueue(threadId) }
+  bindSavedQueue(threadId: string, client: ControlClient, proof: ControlProof, wasEmpty: boolean) {
+    const origin = this.origins.get(threadId)
+    if (this.pausedThreadIds.has(threadId)) return
+    if (origin && (origin.client.id !== client.id || origin.proof.version !== proof.version)) { this.pauseThreadQueue(threadId); return }
+    if (!origin && !wasEmpty) return
+    this.origins.set(threadId, { client, proof })
+    this.control?.queue(threadId, { paused: false, reason: '', pendingMessageId: null })
+  }
+  private sendId(messageId: string) { return 'queued-' + createHash('sha256').update(messageId).digest('hex') }
+  async assertQueueEditable(threadId: string, client: ControlClient) {
+    let queue = (await readThreadQueueState())[threadId] ?? []
+    const accepted = await this.control?.acceptedQueueMessageIds(threadId, client)
+    if (accepted?.size && queue.some(message => accepted.has(message.id))) {
+      queue = await withThreadQueueStateUpdate(state => {
+        const remaining = (state[threadId] ?? []).filter(message => !accepted.has(message.id)), next = { ...state }
+        if (remaining.length) next[threadId] = remaining; else delete next[threadId]
+        return { nextState: next, result: remaining }
+      })
+    }
+    const present = new Set(queue.map(message => this.sendId(message.id)))
+    const missing = (await this.control?.pendingQueueReceipts(threadId, client))?.find(receipt => !present.has(receipt.messageId ? this.sendId(receipt.messageId) : receipt.id))
+    if (missing) {
+      const reason = '历史投递待核对：旧版队列条目已缺失，不会重建或重发，后续消息保持排队。'
+      this.control?.queue(threadId, { paused: true, reason, pendingMessageId: missing.id })
+      throw new ControlError('delivery_uncertain', reason)
+    }
+    for (const message of queue) {
+      const receipt = await this.control?.queueReceipt(this.sendId(message.id), threadId, client)
+      if (receipt && ['pending', 'unavailable'].includes(receipt.state)) {
+        this.control?.queue(threadId, { paused: true, reason: '队首投递结果待核对；不会重发，后续消息保持排队。', pendingMessageId: message.id })
+        throw new ControlError('delivery_uncertain', '队列包含投递待核对的消息，不能编辑、删除、调序或继续发送。请先核对执行宿主与回执。')
+      }
+    }
+  }
+  async refreshStatus(threadId: string, client: ControlClient) {
+    this.control?.queue(threadId, { count: ((await readThreadQueueState())[threadId] ?? []).length })
+    const origin = this.origins.get(threadId), state = this.control?.status(threadId, client)
+    const valid = origin && state?.owner?.id === origin.client.id && state.version === origin.proof.version
+    try { await this.assertQueueEditable(threadId, client) } catch { return }
+    this.control?.queue(threadId, { count: ((await readThreadQueueState())[threadId] ?? []).length })
+    const paused = this.pausedThreadIds.has(threadId) || !valid
+    this.control?.queue(threadId, { paused, reason: paused ? '队列已暂停，请明确继续。' : '', pendingMessageId: null })
+  }
   constructor(private readonly appServer: AppServerProcess, private readonly control?: ConversationControl) {
     this.unsubscribe = appServer.onNotification((notification) => {
       if (!isTurnCompletedNotification(notification)) return
@@ -6399,7 +4907,7 @@ export class BackendQueueProcessor {
   }
 
   scheduleThreadQueueDrain(threadId: string, delayMs = 5000): void {
-    if (!threadId) return
+    if (!threadId || this.pausedThreadIds.has(threadId)) return
     const normalizedDelayMs = Math.max(0, delayMs)
     const nextDueAt = Date.now() + normalizedDelayMs
     const existingDueAt = this.queueDrainDueAtByThreadId.get(threadId)
@@ -6421,18 +4929,23 @@ export class BackendQueueProcessor {
   }
 
   async processThreadQueue(threadId: string): Promise<void> {
+    if (this.pausedThreadIds.has(threadId)) return
     if (this.control) {
       const origin = this.origins.get(threadId)
       if (!origin) return // Restarted services never replay an unconfirmed old queue.
-      try { await this.control.mutate(threadId, origin.client, origin.proof, () => this.processAuthorizedQueue(threadId), false) } catch { this.origins.delete(threadId) }
+      try { await this.control.mutate(threadId, origin.client, origin.proof, () => this.processAuthorizedQueue(threadId), false) } catch { this.pauseThreadQueue(threadId) }
       return
     }
     await this.processAuthorizedQueue(threadId)
   }
   private async processAuthorizedQueue(threadId: string): Promise<void> {
+    // Recheck after the serial lock: an earlier queued drain may have been paused meanwhile.
+    if (this.pausedThreadIds.has(threadId) || (this.control && !this.origins.has(threadId))) return
     if (this.processingThreadIds.has(threadId)) return
     this.processingThreadIds.add(threadId)
     try {
+      const origin = this.origins.get(threadId)
+      if (this.control && origin) await this.assertQueueEditable(threadId, origin.client)
       const canStart = await this.canStartQueuedTurn(threadId)
       if (!canStart) {
         if (await this.hasQueuedTurns(threadId)) {
@@ -6440,24 +4953,33 @@ export class BackendQueueProcessor {
         }
         return
       }
-      const next = await this.popNextQueuedTurn(threadId)
+      const next = await this.peekNextQueuedTurn(threadId)
       if (!next) return
       try {
         await this.startQueuedTurn(next)
+        await this.removeAcceptedTurn(next)
         if (await this.hasQueuedTurns(threadId)) {
           this.scheduleThreadQueueDrain(threadId)
         }
       } catch (error) {
-        await this.restoreQueuedTurn(next)
-        if (error instanceof ControlError) { this.origins.delete(threadId); return }
-        this.scheduleThreadQueueDrain(threadId)
+        this.pauseThreadQueue(threadId, error)
       }
-    } catch {
-      // Queue processing is best-effort. Keep the bridge alive if app-server is unavailable.
-      this.scheduleThreadQueueDrain(threadId)
+    } catch (error) {
+      this.pauseThreadQueue(threadId, error)
     } finally {
       this.processingThreadIds.delete(threadId)
     }
+  }
+
+  private pauseThreadQueue(threadId: string, error?: unknown): void {
+    this.pausedThreadIds.add(threadId)
+    this.origins.delete(threadId)
+    clearTimeout(this.queueDrainTimersByThreadId.get(threadId))
+    this.queueDrainTimersByThreadId.delete(threadId)
+    this.queueDrainDueAtByThreadId.delete(threadId)
+    this.control?.queue(threadId, { paused: true, reason: error instanceof Error ? error.message : '控制权已变化，请明确继续队列。', ...(error instanceof ControlError && error.code === 'delivery_uncertain' ? {} : { pendingMessageId: null }) })
+    if (error) this.control?.activity(threadId,
+      error instanceof ControlError && error.code === 'thread_writer_conflict' || /already has an active writer/iu.test(String(error)) ? 'external' : 'unknown')
   }
 
   private async hasQueuedTurns(threadId: string): Promise<boolean> {
@@ -6471,45 +4993,36 @@ export class BackendQueueProcessor {
     // A start acknowledgement can precede native metadata/cache updates.
     if (this.control && origin && ['running', 'approval'].includes(this.control.status(threadId, origin.client).activity)) return false
     const response = asRecord(await this.appServer.rpc('thread/read', { threadId, includeTurns: false }))
+    if (response?.webReadOnlyReason === 'thread_writer_conflict') throw new ControlError('thread_writer_conflict', '对话由其他后台占用，队列已暂停。')
     const thread = asRecord(response?.thread)
-    if (!thread) return false
+    if (!thread) throw new ControlError('queue_state_unknown', '无法确认对话状态，队列已暂停。')
 
     const status = asRecord(thread.status)
     const statusType = readNonEmptyString(status?.type)
     if (statusType === 'inProgress' || statusType === 'running' || statusType === 'active') return false
+    if (!['idle', 'systemError', 'notLoaded'].includes(statusType)) throw new ControlError('queue_state_unknown', '无法确认对话状态，队列已暂停。')
 
     const turns = Array.isArray(thread.turns) ? thread.turns : []
     return !turns.some((turn) => readNonEmptyString(asRecord(turn)?.status) === 'inProgress')
   }
 
-  private async popNextQueuedTurn(threadId: string): Promise<BackendQueuedTurn | null> {
+  private async peekNextQueuedTurn(threadId: string): Promise<BackendQueuedTurn | null> {
     return withThreadQueueStateUpdate((state) => {
       const queue = state[threadId]
       if (!queue || queue.length === 0) {
         return { nextState: state, result: null }
       }
 
-      const [message, ...rest] = queue
-      const nextState = { ...state }
-      if (rest.length > 0) {
-        nextState[threadId] = rest
-      } else {
-        delete nextState[threadId]
-      }
-      return { nextState, result: { threadId, message } }
+      return { nextState: state, result: { threadId, message: queue[0]! } }
     })
   }
 
-  private async restoreQueuedTurn(turn: BackendQueuedTurn): Promise<void> {
+  private async removeAcceptedTurn(turn: BackendQueuedTurn): Promise<void> {
     await withThreadQueueStateUpdate((state) => {
-      const queue = state[turn.threadId] ?? []
-      return {
-        nextState: {
-          ...state,
-          [turn.threadId]: [turn.message, ...queue],
-        },
-        result: undefined,
-      }
+      const queue = (state[turn.threadId] ?? []).filter(message => message.id !== turn.message.id)
+      const nextState = { ...state }
+      if (queue.length) nextState[turn.threadId] = queue; else delete nextState[turn.threadId]
+      return { nextState, result: undefined }
     })
   }
 
@@ -6550,7 +5063,7 @@ export class BackendQueueProcessor {
     throw new Error(`${mode === 'plan' ? 'Plan' : 'Default'} mode requires an available model.`)
   }
 
-  private async buildQueuedTurnParams(turn: BackendQueuedTurn): Promise<Record<string, unknown>> {
+  private async buildQueuedTurnParams(turn: BackendQueuedTurn, expectedTurnId?: string): Promise<Record<string, unknown>> {
     const localImageAttachments: StoredQueuedMessage['fileAttachments'] = []
     for (const imageUrl of turn.message.imageUrls) {
       const localImagePath = extractLocalImagePathFromUrl(imageUrl.trim())
@@ -6591,6 +5104,7 @@ export class BackendQueueProcessor {
       threadId: turn.threadId,
       input,
     }
+    if (expectedTurnId) return { ...params, expectedTurnId }
     if (dedupedFileAttachments.length > 0) {
       params.attachments = dedupedFileAttachments.map((f) => ({ label: f.label, path: f.path, fsPath: f.fsPath }))
     }
@@ -6612,13 +5126,48 @@ export class BackendQueueProcessor {
     return params
   }
 
+  /** The caller holds control.mutate() for this thread, shared with the queue drain. */
+  async steerQueuedMessage(threadId: string, client: ControlClient, proof: ControlProof, requestId: string, messageId: string, expectedTurnId: string) {
+    if (!this.control || !messageId || messageId.length > 200) throw new ControlError('control_invalid', '无效的队列项。')
+    try {
+      if (!await this.control.receipt(requestId, client)) await this.assertQueueEditable(threadId, client)
+      const result = await this.control.journalSend(threadId, client, proof, requestId,
+        { method: 'codexui/queue/steer', threadId, messageId, expectedTurnId }, async () => {
+          const state = this.control!.runtime(threadId)
+          if (!expectedTurnId || state.turnId !== expectedTurnId || !['running', 'approval'].includes(state.activity)) throw new ControlError('control_turn_changed', '当前轮次已改变，队列项未发送并已保留。请核对后重试。')
+          const message = ((await readThreadQueueState())[threadId] ?? []).find(row => row.id === messageId)
+          if (!message) throw new ControlError('request_not_sent', '队列项已改变或已处理，请刷新核对；没有重新发送。')
+          const params = await this.buildQueuedTurnParams({ threadId, message }, expectedTurnId)
+          const response = await this.appServer.rpc('turn/steer', params)
+          if (asRecord(response)?.turnId !== expectedTurnId) throw new ControlError('delivery_uncertain', '补充结果待核对，队列项已保留，不会自动重发。')
+          return response
+        }, messageId)
+      await withThreadQueueStateUpdate(state => {
+        const remaining = (state[threadId] ?? []).filter(message => message.id !== messageId), next = { ...state }
+        if (remaining.length) next[threadId] = remaining; else delete next[threadId]
+        return { nextState: next, result: undefined }
+      })
+      return result
+    } catch (error) {
+      this.pauseThreadQueue(threadId)
+      throw error
+    } finally { await this.refreshStatus(threadId, client) }
+  }
+
   private async startQueuedTurn(turn: BackendQueuedTurn): Promise<void> {
-    await this.appServer.rpc('thread/resume', { threadId: turn.threadId })
-    const params = await this.buildQueuedTurnParams(turn)
     const origin = this.origins.get(turn.threadId)
+    const id = this.sendId(turn.message.id)
+    if (this.control && origin) {
+      const receipt = await this.control.queueReceipt(id, turn.threadId, origin.client)
+      if (receipt?.state === 'completed') return
+      if (receipt && ['pending', 'unavailable'].includes(receipt.state)) throw new ControlError('delivery_uncertain', '队首消息投递结果待核对，后续消息保持排队，不会重发。')
+    }
+    const resumed = asRecord(await this.appServer.rpc('thread/resume', { threadId: turn.threadId }))
+    if (resumed?.webReadOnlyReason === 'thread_writer_conflict') throw new ControlError('thread_writer_conflict', '对话由其他后台占用，队列已暂停。')
+    if (['active', 'running', 'inProgress'].includes(readNonEmptyString(asRecord(asRecord(resumed?.thread)?.status)?.type))) throw new ControlError('queue_state_unknown', '执行宿主仍有活动任务，队列已暂停，消息未发送。')
+    const params = await this.buildQueuedTurnParams(turn)
     if (this.control) {
       if (!origin) throw new ControlError('control_conflict', '队列控制已失效。')
-      const id = 'queued-' + createHash('sha256').update(turn.message.id).digest('hex')
       await this.control.journalSend(turn.threadId, origin.client, origin.proof, id, params, () => this.appServer.rpc('turn/start', params))
     } else await this.appServer.rpc('turn/start', params)
   }
@@ -6770,26 +5319,44 @@ function getSharedBridgeState(): SharedBridgeState {
     existing.terminalManager?.dispose()
   }
 
-  const appServer = new AppServerProcess()
+  const control = new ConversationControl(join(getCodexHomeDir(), 'webui-send-receipts.jsonl'))
+  const appServer = new AppServerProcess(control)
   const extensions = new ExtensionCatalog(appServer)
   const terminalManager = new ThreadTerminalManager()
-  const control = new ConversationControl(join(getCodexHomeDir(), 'webui-send-receipts.jsonl'))
   appServer.onNotification((notification) => {
+    if (notification.method === 'web/host/changed') {
+      control.hostChanged()
+      if (asRecord(notification.params)?.resetQueues) backendQueueProcessor.pauseAll()
+      return
+    }
     const params = asRecord(notification.params)
     const nested = asRecord(params?.params)
     const threadId = extractThreadIdFromNotificationParams(notification.params) || extractThreadIdFromNotificationParams(nested)
     if (!threadId) return
+    if (params?.desktopSyncOnly === true) return
+    if (notification.method === 'web/thread/writerReleaseState') {
+      const state = params?.state as Parameters<ConversationControl['writerRelease']>[1]
+      if (state.status !== 'invalidated') control.connection(threadId, state.connectionId)
+      control.writerRelease(threadId, state); return
+    }
+    if (notification.method === 'turn/started' || notification.method === 'web/thread/desktopUpdated') control.connection(threadId, readNonEmptyString(params?.webConnectionId) || null)
+    if (notification.method === 'turn/started') control.executionSource(threadId, params?.executionSource === 'desktop' ? 'desktop' : 'web')
+    if (notification.method === 'turn/completed') {
+      const isDesktopSource = params?.executionSource === 'desktop'
+      if (!isDesktopSource && control.runtime(threadId).connectionId !== params?.webConnectionId) return
+      if (isDesktopSource) control.executionSource(threadId, 'desktop')
+    }
     if (notification.method === 'turn/started') control.activity(threadId, 'running', readNonEmptyString(asRecord(params?.turn)?.id))
     if (notification.method === 'turn/completed') control.activity(threadId, 'idle', readNonEmptyString(asRecord(params?.turn)?.id))
     if (notification.method === 'server/request') control.activity(threadId, 'approval', readNonEmptyString(nested?.turnId))
-    if (notification.method === 'thread/closed') control.activity(threadId, 'idle')
+    if (notification.method === 'thread/closed' && !['running', 'approval'].includes(control.runtime(threadId).activity)) control.activity(threadId, 'idle')
     if (notification.method === 'web/thread/desktopUpdated') {
       control.executionSource(threadId, 'desktop')
       const status = readNonEmptyString(asRecord(params?.status)?.type)
       const flags = asRecord(params?.status)?.activeFlags
       control.activity(threadId, status === 'active' ? Array.isArray(flags) && flags.includes('waitingOnApproval') ? 'approval' : 'running' : status === 'idle' || status === 'systemError' ? 'idle' : 'unknown', readNonEmptyString(params?.turnId))
     }
-    if (notification.method === 'web/thread/desktopDisconnected') { control.executionSource(threadId, 'desktop'); control.activity(threadId, 'unknown') }
+    if (notification.method === 'web/thread/desktopDisconnected') { control.connection(threadId, null); control.executionSource(threadId, 'desktop'); control.activity(threadId, 'unknown') }
     if (notification.method === 'web/thread/desktopDetached') { control.executionSource(threadId, 'web'); control.activity(threadId, 'idle') }
   })
   const backendQueueProcessor = new BackendQueueProcessor(appServer, control)
@@ -6806,88 +5373,12 @@ function getSharedBridgeState(): SharedBridgeState {
   return created
 }
 
-async function loadAllThreadsForSearch(appServer: AppServerProcess): Promise<ThreadSearchDocument[]> {
-  const threads: Array<{ id: string; title: string; preview: string }> = []
-  let cursor: string | null = null
-
-  do {
-    const response = asRecord(await appServer.rpc('thread/list', {
-      archived: false,
-      limit: 100,
-      sortKey: 'updated_at',
-      modelProviders: [],
-      cursor,
-    }))
-    const data = Array.isArray(response?.data) ? response.data : []
-    for (const row of data) {
-      const record = asRecord(row)
-      const id = typeof record?.id === 'string' ? record.id : ''
-      if (!id) continue
-      const title = typeof record?.name === 'string' && record.name.trim().length > 0
-        ? record.name.trim()
-        : (typeof record?.preview === 'string' && record.preview.trim().length > 0 ? record.preview.trim() : 'Untitled thread')
-      const preview = typeof record?.preview === 'string' ? record.preview : ''
-      threads.push({ id, title, preview })
-    }
-    cursor = typeof response?.nextCursor === 'string' && response.nextCursor.length > 0 ? response.nextCursor : null
-  } while (cursor)
-
-  const docs: ThreadSearchDocument[] = threads.map((thread) => {
-    const searchableText = [thread.title, thread.preview].filter(Boolean).join('\n')
-    return {
-      id: thread.id,
-      title: thread.title,
-      preview: thread.preview,
-      messageText: '',
-      searchableText,
-    } satisfies ThreadSearchDocument
-  })
-
-  const docsById = new Map<string, ThreadSearchDocument>(docs.map((doc) => [doc.id, doc]))
-  const fullTextThreads = threads.slice(0, THREAD_SEARCH_FULL_TEXT_THREAD_LIMIT)
-  const concurrency = 4
-  for (let offset = 0; offset < fullTextThreads.length; offset += concurrency) {
-    const batch = fullTextThreads.slice(offset, offset + concurrency)
-    const loaded = await Promise.all(batch.map(async (thread) => {
-      try {
-        const readResponse = await appServer.rpc('thread/read', {
-          threadId: thread.id,
-          includeTurns: true,
-        })
-        const messageText = extractThreadMessageText(readResponse)
-        const searchableText = [thread.title, thread.preview, messageText].filter(Boolean).join('\n')
-        return [thread.id, {
-          id: thread.id,
-          title: thread.title,
-          preview: thread.preview,
-          messageText,
-          searchableText,
-        } satisfies ThreadSearchDocument] as const
-      } catch {
-        return null
-      }
-    }))
-    for (const row of loaded) {
-      if (!row) continue
-      docsById.set(row[0], row[1])
-    }
-  }
-
-  return Array.from(docsById.values())
-}
-
-async function buildThreadSearchIndex(appServer: AppServerProcess): Promise<ThreadSearchIndex> {
-  const docs = await loadAllThreadsForSearch(appServer)
-  const docsById = new Map<string, ThreadSearchDocument>(docs.map((doc) => [doc.id, doc]))
-  return { docsById }
-}
-
 export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
   const { appServer, extensions, terminalManager, methodCatalog, backendQueueProcessor, control } = getSharedBridgeState()
   const searchIndex = new ExpiringSnapshot(() => buildThreadSearchIndex(appServer), 30_000)
   const invalidateSearch = () => searchIndex.invalidate()
   const unsubscribeSearch = appServer.onNotification(event => {
-    if (/^(thread\/|turn\/completed|item\/completed)/u.test(event.method)) invalidateSearch()
+    if (/^(thread\/|turn\/completed|item\/completed|web\/thread\/desktopUpdated)/u.test(event.method)) invalidateSearch()
   })
   const getThreadSearchIndex = () => searchIndex.get()
   function scopeFor(req: IncomingMessage): string {
@@ -6902,20 +5393,9 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
   function checkOrigin(req: IncomingMessage) {
     if (!isRequestOriginAllowed(req)) throw new ControlError('control_invalid', '请求来源不匹配。')
   }
-  async function stopAndWait(threadId: string, client: ControlClient) {
-    const state = control.status(threadId, client)
-    if (state.activity === 'idle') return
-    if (!state.turnId || !['running', 'approval'].includes(state.activity)) throw new ControlError('control_unknown', '无法确认活动任务，未执行停止或接管。请刷新核对。')
-    let cleanup = () => {}
-    const completed = new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => { cleanup(); reject(new ControlError('control_unknown', '停止尚未确认完成，控制权未转移。请刷新核对最新状态。')) }, 15000)
-      const unsubscribe = appServer.onNotification((event) => {
-        if (event.method === 'turn/completed' && extractThreadIdFromNotificationParams(event.params) === threadId) { cleanup(); resolve() }
-      })
-      cleanup = () => { clearTimeout(timer); unsubscribe() }
-    })
-    void completed.catch(() => undefined)
-    try { await appServer.rpc('turn/interrupt', { threadId, turnId: state.turnId }); await completed } finally { cleanup() }
+  async function stopAndWait(threadId: string, body: Record<string, unknown> | null) {
+    await appServer.stopTurn({ threadId, expectedTurnId: readNonEmptyString(body?.expectedTurnId), expectedConnectionId: readNonEmptyString(body?.expectedConnectionId) }, () => control.runtime(threadId))
+    control.activity(threadId, 'idle', readNonEmptyString(body?.expectedTurnId))
   }
 
   const middleware = async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
@@ -7152,11 +5632,13 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
         const threadId = readNonEmptyString(body?.threadId) || url.searchParams.get('threadId') || ''
         if (req.method === 'GET' && route === 'state') {
           await appServer.observeDesktopThread(threadId)
+          control.connection(threadId, appServer.connectionId(threadId))
+          await backendQueueProcessor.refreshStatus(threadId, client)
           setJson(res, 200, { data: control.status(threadId, client) }); return
         }
         if (req.method === 'POST' && route === 'claim') {
           const data = await control.claim(threadId, client, readNonEmptyString(body?.epoch), Number(body?.version), body?.takeover === true,
-            body?.stop === true ? () => stopAndWait(threadId, client) : undefined)
+            body?.stop === true ? () => stopAndWait(threadId, body) : undefined)
           setJson(res, 200, { data }); return
         }
         if (req.method === 'POST' && route === 'recheck') {
@@ -7165,11 +5647,25 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
             control.executionSource(threadId, 'executionSource' in checked && checked.executionSource === 'desktop' ? 'desktop' : 'web')
             const previous = control.status(threadId, client)
             control.activity(threadId, checked.activity === 'running' && previous.activity === 'approval' ? 'approval' : checked.activity, checked.turnId)
+            if (checked.activity === 'unknown') throw new ControlError('writer_state_unknown', '当前写入状态尚不能确认，请稍后重新检查；草稿尚未发送。')
+            if ('writerReleased' in checked && !checked.writerReleased) throw new ControlError('writer_release_unconfirmed', '任务当前空闲，但网页写入权释放尚未确认。请稍后重新检查；没有停止任务或重复发送消息。')
             return control.status(threadId, client)
           })
           setJson(res, 200, { data }); return
         }
-        if (req.method === 'POST' && route === 'heartbeat') { setJson(res, 200, { data: control.heartbeat(threadId, client, proofFor(req)) }); return }
+        if (req.method === 'POST' && route === 'stop') {
+          await control.mutate(threadId, client, proofFor(req), () => stopAndWait(threadId, body))
+          setJson(res, 200, { data: control.status(threadId, client) }); return
+        }
+        if (req.method === 'POST' && route === 'queue-resume') {
+          await control.mutate(threadId, client, proofFor(req), async () => {
+            await backendQueueProcessor.assertQueueEditable(threadId, client)
+            backendQueueProcessor.authorize(threadId, client, proofFor(req)!)
+          })
+          backendQueueProcessor.scheduleThreadQueueDrain(threadId, 0)
+          setJson(res, 200, { data: control.status(threadId, client) }); return
+        }
+        if (req.method === 'POST' && route === 'heartbeat') { await backendQueueProcessor.refreshStatus(threadId, client); setJson(res, 200, { data: control.heartbeat(threadId, client, proofFor(req)) }); return }
         if (req.method === 'POST' && route === 'release') {
           setJson(res, 200, { data: await control.release(threadId, client, proofFor(req), () => appServer.rpc('codexui/thread/release', { threadId })) }); return
         }
@@ -7211,9 +5707,20 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
           const params = asRecord(body.params)
           const threadId = readNonEmptyString(params?.threadId)
           const method = body.method
-          const mutates = method.startsWith('turn/') || (method.startsWith('thread/') && !['thread/read', 'thread/list', 'thread/loaded/list', 'thread/goal/get'].includes(method)) || method === 'codexui/thread/release'
+          const mutates = method.startsWith('turn/') || (method.startsWith('thread/') && !['thread/read', 'thread/list', 'thread/loaded/list', 'thread/goal/get'].includes(method)) || method === 'codexui/thread/release' || method === 'codexui/queue/steer'
           const run = async () => {
             try {
+              if (method === 'codexui/queue/steer') return backendQueueProcessor.steerQueuedMessage(threadId, clientFor(req), proofFor(req)!, body.requestId ?? '', readNonEmptyString(params?.messageId), readNonEmptyString(params?.expectedTurnId))
+              if (method === 'turn/steer') {
+                const state = control.status(threadId, clientFor(req))
+                if (!params?.expectedTurnId || state.turnId !== params.expectedTurnId || !['running', 'approval'].includes(state.activity)) {
+                  throw new ControlError('control_turn_changed', '当前运行轮次已改变或尚未确认，补充未发送。请核对状态后手动发送。')
+                }
+              }
+              if (method === 'turn/interrupt') {
+                await stopAndWait(threadId, { expectedTurnId: params?.turnId, expectedConnectionId: params?.expectedConnectionId })
+                return {}
+              }
               if (method === 'thread/start' && typeof params?.projectId === 'string' && params.projectId) {
                 const metadata = await readWorkspaceRootsState()
                 const local = metadata.localProjects?.find(project => project.id === params.projectId)
@@ -7221,12 +5728,16 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
                 params.projectId = await resolveNativeProject(appServer, local)
               }
               let result = await callRpcWithArchiveRecovery(appServer, method, body.params ?? null)
+              if (method === 'turn/steer' && asRecord(result)?.turnId !== params?.expectedTurnId) {
+                throw new ControlError('delivery_uncertain', '补充结果未能确认属于原轮次。请核对最新历史，不会自动重发。')
+              }
               if (method === 'thread/list' && !params?.cursor && !params?.archived && !(Array.isArray(params?.modelProviders) && params.modelProviders.length) && Object.keys(params ?? {}).every(key => ['cursor', 'archived', 'limit', 'sortKey', 'modelProviders'].includes(key))) {
                 result = await includeForkedThreads(getCodexHomeDir(), appServer, result)
               }
               if (method === 'skills/config/write') extensions.invalidate()
               const thread = asRecord(asRecord(result)?.thread)
               const turn = asRecord(asRecord(result)?.turn)
+              if (threadId && ['turn/start', 'thread/resume'].includes(method)) control.connection(threadId, appServer.connectionId(threadId))
               if (threadId && method === 'turn/start') control.activity(threadId, ['completed', 'failed', 'interrupted'].includes(readNonEmptyString(turn?.status)) ? 'idle' : 'running', readNonEmptyString(turn?.id))
               if (threadId && method === 'thread/resume') control.activity(threadId, asRecord(result)?.webReadOnlyReason === 'thread_writer_conflict' ? 'external' : ['active', 'inProgress', 'running'].includes(readNonEmptyString(asRecord(thread?.status)?.type)) ? 'running' : 'idle')
               if (threadId && method === 'thread/resume') control.executionSource(threadId, asRecord(result)?.webExecutionSource === 'desktop' ? 'desktop' : 'web')
@@ -7245,8 +5756,8 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
             checkOrigin(req)
             const client = clientFor(req)
             if (threadId) {
-              rpcResult = method === 'turn/start'
-                ? await control.sendOnce(threadId, client, proofFor(req), body.requestId ?? '', body.params, run)
+              rpcResult = method === 'turn/start' || method === 'turn/steer'
+                ? await control.sendOnce(threadId, client, proofFor(req), body.requestId ?? '', method === 'turn/steer' ? { method, params: body.params } : body.params, run)
                 : await control.mutate(threadId, client, proofFor(req), run)
             } else {
               if (method !== 'thread/start') throw new ControlError('control_invalid', '会话操作缺少 threadId。')
@@ -7394,8 +5905,7 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
         }
 
         try {
-          const sessionLogRaw = await readFile(sessionPath, 'utf8')
-          setJson(res, 200, { data: buildSessionFileChangeFallback(threadReadResult, sessionLogRaw) })
+          setJson(res, 200, { data: await readCachedSessionFileChangeFallback(threadReadResult, sessionPath) })
         } catch {
           setJson(res, 200, { data: [] })
         }
@@ -7436,10 +5946,12 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
 
           const sessionPath = readNonEmptyString(thread?.path)
           let sessionSize = 0
+          let sessionMtimeMs = 0
           if (sessionPath && isAbsolute(sessionPath)) {
             try {
               const s = await stat(sessionPath)
               sessionSize = s.size
+              sessionMtimeMs = s.mtimeMs
             } catch { /* missing */ }
           }
 
@@ -7453,8 +5965,10 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
 
           if (sessionPath && isAbsolute(sessionPath) && sessionSize > 0) {
             try {
-              const sessionLogRaw = await readFile(sessionPath, 'utf8')
-              turns = mergeSessionCommandsIntoTurns(turns, sessionLogRaw)
+              turns = await readCachedSessionCommandsMergedTurns(turns, sessionPath, {
+                size: sessionSize,
+                mtimeMs: sessionMtimeMs,
+              })
             } catch {
               // Session log not available — continue without command recovery
             }
@@ -7735,6 +6249,10 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
       }
 
       if (req.method === 'GET' && url.pathname === '/codex-api/thread-queue-state') {
+        if (req.headers['x-codex-client']) {
+          const client = clientFor(req)
+          for (const threadId of Object.keys(await readThreadQueueState())) await backendQueueProcessor.refreshStatus(threadId, client)
+        }
         const state = await readThreadQueueState()
         setJson(res, 200, { data: state })
         return
@@ -8338,22 +6856,23 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
         if (!mutation || typeof mutation.threadId !== 'string' || !(mutation.projectId === null || typeof mutation.projectId === 'string')) {
           setJson(res, 400, { error: 'Invalid thread project assignment' }); return
         }
+        const change = { threadId: mutation.threadId, projectId: mutation.projectId }
+        let sidebarUpdated = false
         try {
           checkOrigin(req)
-          await control.mutate(mutation.threadId as string, clientFor(req), proofFor(req), () => queueWorkspaceRootsMutation(async () => {
-            const path = getCodexGlobalStatePath()
-            const snapshot = await readFile(path, 'utf8')
-            const next = applyThreadProjectMutation(asRecord(JSON.parse(snapshot)) ?? {}, { threadId: mutation.threadId as string, projectId: mutation.projectId as string | null })
-            const local = readDesktopProjectMetadata(next).localProjects?.find(project => project.id === mutation.projectId)
+          await control.mutate(change.threadId, clientFor(req), proofFor(req), () => queueWorkspaceRootsMutation(async () => {
+            const payload = await readDesktopProjectState(getCodexHomeDir())
+            const next = applyThreadProjectMutation(payload, change)
+            const local = readDesktopProjectMetadata(next).localProjects?.find(project => project.id === change.projectId)
             const nativeId = local ? await resolveNativeProject(appServer, local) : null
-            await saveNativeThreadProject(appServer, mutation.threadId as string, nativeId)
-            // Desktop keeps this JSON file in memory and overwrites external edits.
-            // Only commit through native RPC; do not race the desktop's state writer.
+            await saveNativeThreadProject(appServer, change.threadId, nativeId)
+            // A null native ID alone still allows the desktop's saved assignment to win.
+            sidebarUpdated = updateSqliteProjectState(getCodexHomeDir(), state => applyThreadProjectMutation(state, change))
           }))
         } catch (error) {
           setJson(res, 409, { error: error instanceof Error ? error.message : 'Failed to assign thread project' }); return
         }
-        setJson(res, 200, { ok: true, warning: '项目归属已写入 Codex 原生数据库，但当前桌面客户端的即时显示尚不能确认。请在客户端核对；本次不会改写桌面缓存文件。' })
+        setJson(res, 200, { ok: true, ...(!sidebarUpdated ? { warning: '项目归属已写入 Codex 原生数据库，但当前桌面客户端的即时显示尚不能确认。请在客户端核对；本次不会改写桌面缓存文件。' } : {}) })
         return
       }
 
@@ -8363,10 +6882,7 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
           || ((mutation.type === 'rename' || mutation.type === 'remove') && typeof mutation.projectId === 'string' && (mutation.type !== 'rename' || typeof mutation.name === 'string')))
         if (!valid) { setJson(res, 400, { error: 'Invalid local project mutation' }); return }
         await queueWorkspaceRootsMutation(async () => {
-          const path = getCodexGlobalStatePath()
-          const snapshot = await readFile(path, 'utf8')
-          const next = applyLocalProjectMutation(asRecord(JSON.parse(snapshot)) ?? {}, mutation as LocalProjectMutation)
-          await writeWorkspaceStateSnapshot(path, snapshot, next)
+          await updateDesktopProjectState(getCodexHomeDir(), payload => applyLocalProjectMutation(payload, mutation as LocalProjectMutation))
         })
         setJson(res, 200, { ok: true })
         return
@@ -8387,12 +6903,17 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
         for (const threadId of Object.keys(patch)) {
           const proof = asRecord(proofs[threadId]) as ControlProof | null
           await control.mutate(threadId, client, proof, async () => {
+            await backendQueueProcessor.assertQueueEditable(threadId, client)
+            const accepted = await control.acceptedQueueMessageIds(threadId, client)
+            let wasEmpty = false
             await withThreadQueueStateUpdate((state) => {
+              wasEmpty = !(state[threadId]?.length)
               const next = { ...state }; const normalized = normalizeThreadQueueState({ [threadId]: patch[threadId] })
-              if (normalized[threadId]) next[threadId] = normalized[threadId]; else delete next[threadId]
+              const remaining = (normalized[threadId] ?? []).filter(message => !accepted.has(message.id))
+              if (remaining.length) next[threadId] = remaining; else delete next[threadId]
               return { nextState: next, result: undefined }
             })
-            backendQueueProcessor.authorize(threadId, client, proof!)
+            backendQueueProcessor.bindSavedQueue(threadId, client, proof!, wasEmpty)
           })
         }
         void backendQueueProcessor.scheduleAllQueuedThreads()
@@ -8427,8 +6948,11 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
             res.end()
             return
           }
-          const chatEntries = await collectProjectChatZipEntries(cwd)
-          await streamProjectZip(cwd, res, chatEntries)
+          const [chatEntries, ignoreMatcher] = await Promise.all([
+            collectProjectChatZipEntries(cwd),
+            createProjectZipIgnoreMatcher(cwd),
+          ])
+          await streamProjectZipWithMatcher(cwd, res, ignoreMatcher, chatEntries)
           res.end()
         } catch (error) {
           if (!res.headersSent) {
@@ -8613,13 +7137,7 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
         }
 
         try {
-          const files = await listFilesWithRipgrep(cwd)
-          const scored = files
-            .map((path) => ({ path, score: scoreFileCandidate(path, query) }))
-            .filter((row) => query.length === 0 || row.score < 10)
-            .sort((a, b) => (a.score - b.score) || a.path.localeCompare(b.path))
-            .slice(0, limit)
-            .map((row) => ({ path: row.path }))
+          const scored = await searchComposerFiles(cwd, query, limit)
           setJson(res, 200, { data: scored })
         } catch (error) {
           setJson(res, error instanceof HttpError ? error.statusCode : 500, { error: getErrorMessage(error, 'Failed to search files') })
@@ -8733,10 +7251,7 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
         }
 
         const index = await getThreadSearchIndex()
-        const matchedIds = Array.from(index.docsById.entries())
-          .filter(([, doc]) => isExactPhraseMatch(query, doc))
-          .slice(0, limit)
-          .map(([id]) => id)
+        const matchedIds = searchThreadIndex(index, query, limit)
 
         setJson(res, 200, { data: { threadIds: matchedIds, indexedThreadCount: index.docsById.size } })
         return
@@ -8829,8 +7344,9 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
         checkOrigin(req)
         const client = clientFor(req), proof = proofFor(req)
         await control.mutate(threadId, client, proof, async () => {
+          const wasEmpty = !((await readThreadQueueState())[threadId]?.length)
           await appendThreadQueuedMessage(threadId, buildHeartbeatQueuedMessage(automation))
-          backendQueueProcessor.authorize(threadId, client, proof!)
+          backendQueueProcessor.bindSavedQueue(threadId, client, proof!, wasEmpty)
         })
         backendQueueProcessor.scheduleThreadQueueDrain(threadId, 0)
         setJson(res, 200, { data: { queued: true } })
@@ -8928,6 +7444,7 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
   middleware.subscribeNotifications = (
     listener: (value: { method: string; params: unknown; atIso: string }) => void,
   ) => {
+    const releaseWatcher = appServer.acquireSessionSyncSubscriber()
     const unsubscribeAppServer = appServer.onNotification((notification: { method: string; params: unknown }) => {
       listener({
         ...notification,
@@ -8943,6 +7460,7 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
     return () => {
       unsubscribeAppServer()
       unsubscribeTerminal()
+      releaseWatcher()
     }
   }
 

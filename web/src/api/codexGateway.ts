@@ -1,4 +1,4 @@
-import { mutationHeaders, identityHeaders, conversationStates, releaseControl } from './conversationControl'
+import { mutationHeaders, identityHeaders, conversationStates, releaseControl, stopThreadControl } from './conversationControl'
 import type { ReasoningEffort as UiReasoningEffort } from '../types/codex'
 import { normalizeProjectMetadata, type DesktopProjectMetadata, type LocalProjectMutation } from '../workspaceProjects.js'
 import { modelCapabilities } from './modelCapabilities'
@@ -27,7 +27,7 @@ import type {
   ThreadStartResponse,
   Turn,
 } from './appServerDtos'
-import { extractErrorMessage, normalizeCodexApiError, isThreadWriterConflict } from './codexErrors'
+import { CodexApiError, extractErrorMessage, normalizeCodexApiError, isThreadWriterConflict } from './codexErrors'
 import {
   readActiveTurnIdFromResponse,
   normalizeThreadGroupsV2,
@@ -758,6 +758,7 @@ async function getThreadSummaryV2(threadId: string): Promise<UiThread> {
 async function getThreadDetailV2(threadId: string): Promise<{
   model: string
   modelProvider: string
+  updatedAtIso: string
   messages: UiMessage[]
   inProgress: boolean
   activeTurnId: string
@@ -770,9 +771,11 @@ async function getThreadDetailV2(threadId: string): Promise<{
   })
   const startTurnIndex = readThreadTurnStartIndex(payload)
   const normalized = normalizeThreadMessagesV2(payload, startTurnIndex)
+  const updatedAt = new Date((payload.thread?.updatedAt ?? NaN) * 1000)
   return {
     model: normalizeThreadModelFromPayload(payload),
     modelProvider: normalizeThreadModelProviderFromPayload(payload),
+    updatedAtIso: Number.isNaN(updatedAt.getTime()) ? '' : updatedAt.toISOString(),
     messages: normalized,
     inProgress: readThreadInProgressFromResponse(payload),
     activeTurnId: readActiveTurnIdFromResponse(payload),
@@ -853,6 +856,7 @@ export async function getThreadSummary(threadId: string): Promise<UiThread> {
 export async function getThreadDetail(threadId: string): Promise<{
   model: string
   modelProvider: string
+  updatedAtIso: string
   messages: UiMessage[]
   inProgress: boolean
   activeTurnId: string
@@ -1807,7 +1811,7 @@ function buildTextWithAttachments(
   for (const f of files) {
     prefix += `\n## ${f.label}: ${f.path}\n`
   }
-  return `${prefix}\n## My request for Codex:\n\n${prompt}\n`
+  return `${prefix}\n## My request for codex:\n\n${prompt}\n`
 }
 
 function fileNameFromPath(pathValue: string): string {
@@ -1868,6 +1872,48 @@ async function resolveCollaborationModeSettings(
   throw new Error(`${mode === 'plan' ? 'Plan' : 'Default'} mode requires an available model. Wait for models to load and try again.`)
 }
 
+function buildTurnInput(text: string, imageUrls: string[], skills: Array<{ name: string; path: string }> | undefined, fileAttachments: FileAttachmentParam[]) {
+  const localImageAttachments: FileAttachmentParam[] = []
+  for (const imageUrl of imageUrls) {
+    const localImagePath = extractLocalImagePathFromUrl(imageUrl.trim())
+    if (!localImagePath) continue
+    localImageAttachments.push({
+      label: fileNameFromPath(localImagePath),
+      path: localImagePath,
+      fsPath: localImagePath,
+    })
+  }
+  const allFileAttachments = [...fileAttachments, ...localImageAttachments]
+  const dedupedFileAttachments = allFileAttachments.filter((entry, index) =>
+    allFileAttachments.findIndex((candidate) => candidate.fsPath === entry.fsPath) === index)
+  const finalText = buildTextWithAttachments(text, dedupedFileAttachments)
+  const input: Array<Record<string, unknown>> = [{ type: 'text', text: finalText, text_elements: [] }]
+  for (const imageUrl of imageUrls) {
+    const normalizedUrl = imageUrl.trim()
+    if (!normalizedUrl) continue
+    const localImagePath = extractLocalImagePathFromUrl(normalizedUrl)
+    if (localImagePath) {
+      input.push({
+        type: 'localImage',
+        path: localImagePath,
+      })
+      continue
+    }
+    input.push({
+      type: 'image',
+      url: normalizedUrl,
+      image_url: normalizedUrl,
+    })
+  }
+  if (skills) {
+    for (const skill of skills) {
+      input.push({ type: skill.path.startsWith('plugin://') ? 'mention' : 'skill', name: skill.name, path: skill.path })
+    }
+  }
+  const attachments = dedupedFileAttachments.map((f) => ({ label: f.label, path: f.path, fsPath: f.fsPath }))
+  return { input, attachments }
+}
+
 export async function startThreadTurn(
   threadId: string,
   text: string,
@@ -1880,44 +1926,7 @@ export async function startThreadTurn(
 ): Promise<string> {
   try {
     const normalizedModel = model?.trim() ?? ''
-    const localImageAttachments: FileAttachmentParam[] = []
-    for (const imageUrl of imageUrls) {
-      const localImagePath = extractLocalImagePathFromUrl(imageUrl.trim())
-      if (!localImagePath) continue
-      localImageAttachments.push({
-        label: fileNameFromPath(localImagePath),
-        path: localImagePath,
-        fsPath: localImagePath,
-      })
-    }
-    const allFileAttachments = [...fileAttachments, ...localImageAttachments]
-    const dedupedFileAttachments = allFileAttachments.filter((entry, index) =>
-      allFileAttachments.findIndex((candidate) => candidate.fsPath === entry.fsPath) === index)
-    const finalText = buildTextWithAttachments(text, dedupedFileAttachments)
-    const input: Array<Record<string, unknown>> = [{ type: 'text', text: finalText, text_elements: [] }]
-    for (const imageUrl of imageUrls) {
-      const normalizedUrl = imageUrl.trim()
-      if (!normalizedUrl) continue
-      const localImagePath = extractLocalImagePathFromUrl(normalizedUrl)
-      if (localImagePath) {
-        input.push({
-          type: 'localImage',
-          path: localImagePath,
-        })
-        continue
-      }
-      input.push({
-        type: 'image',
-        url: normalizedUrl,
-        image_url: normalizedUrl,
-      })
-    }
-    if (skills) {
-      for (const skill of skills) {
-        input.push({ type: skill.path.startsWith('plugin://') ? 'mention' : 'skill', name: skill.name, path: skill.path })
-      }
-    }
-    const attachments = dedupedFileAttachments.map((f) => ({ label: f.label, path: f.path, fsPath: f.fsPath }))
+    const { input, attachments } = buildTurnInput(text, imageUrls, skills, fileAttachments)
     const params: Record<string, unknown> = {
       threadId,
       input,
@@ -1947,6 +1956,16 @@ export async function startThreadTurn(
   }
 }
 
+export async function steerThreadTurn(
+  threadId: string, expectedTurnId: string, text: string, imageUrls: string[] = [],
+  skills: Array<{ name: string; path: string }> = [], fileAttachments: FileAttachmentParam[] = [],
+): Promise<string> {
+  if (!expectedTurnId) throw new CodexApiError('当前运行轮次尚未确认，补充未发送。请刷新状态。', { code: 'control_conflict', method: 'turn/steer' })
+  const { input } = buildTurnInput(text, imageUrls, skills, fileAttachments)
+  const result = await callRpc<{ turnId: string }>('turn/steer', { threadId, expectedTurnId, input })
+  return result.turnId
+}
+
 export async function interruptThreadTurn(threadId: string, turnId?: string): Promise<void> {
   const normalizedThreadId = threadId.trim()
   const normalizedTurnId = turnId?.trim() || ''
@@ -1956,7 +1975,7 @@ export async function interruptThreadTurn(threadId: string, turnId?: string): Pr
     if (!normalizedTurnId) {
       throw new Error('turn/interrupt requires turnId')
     }
-    await callRpc('turn/interrupt', { threadId: normalizedThreadId, turnId: normalizedTurnId })
+    await stopThreadControl(normalizedThreadId, normalizedTurnId)
   } catch (error) {
     throw normalizeCodexApiError(error, `Failed to interrupt turn for thread ${normalizedThreadId}`, 'turn/interrupt')
   }
@@ -2614,8 +2633,10 @@ function invalidateWorkspaceRootsStateCache(): void {
 }
 
 let lastQueueSnapshot: ThreadQueueState = {}
+let queueSnapshotRevision = 0
 export async function getThreadQueueState(): Promise<ThreadQueueState> {
-  const response = await fetch('/codex-api/thread-queue-state')
+  const revision = queueSnapshotRevision
+  const response = await fetch('/codex-api/thread-queue-state', { headers: await identityHeaders() })
   const payload = (await response.json()) as unknown
   if (!response.ok) {
     throw new Error('Failed to load thread queue state')
@@ -2624,11 +2645,19 @@ export async function getThreadQueueState(): Promise<ThreadQueueState> {
     payload && typeof payload === 'object' && !Array.isArray(payload)
       ? (payload as Record<string, unknown>)
       : {}
-  lastQueueSnapshot = normalizeThreadQueueState(envelope.data)
-  return lastQueueSnapshot
+  const latest = normalizeThreadQueueState(envelope.data)
+  if (revision === queueSnapshotRevision) lastQueueSnapshot = latest
+  return latest
+}
+
+export async function steerQueuedTurn(threadId: string, messageId: string, expectedTurnId: string) {
+  queueSnapshotRevision++
+  try { return await callRpc<{ turnId: string }>('codexui/queue/steer', { threadId, messageId, expectedTurnId }) }
+  finally { queueSnapshotRevision++ }
 }
 
 export async function setThreadQueueState(nextState: ThreadQueueState): Promise<void> {
+  queueSnapshotRevision++
   const normalized = normalizeThreadQueueState(nextState)
   const patch: ThreadQueueState = {}
   const proofs: Record<string, unknown> = {}
@@ -2648,6 +2677,7 @@ export async function setThreadQueueState(nextState: ThreadQueueState): Promise<
     throw new Error('无法保存队列，控制权可能已改变；本机草稿保留，请核对后手动发送。')
   }
   lastQueueSnapshot = normalized
+  queueSnapshotRevision++
 }
 
 export async function createWorktree(sourceCwd: string, baseBranch?: string): Promise<WorktreeCreateResult> {

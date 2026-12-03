@@ -397,12 +397,12 @@
             v-if="isTurnInProgress && !hasSubmitContent"
             class="thread-composer-stop"
             type="button"
-            :aria-label="isStopPending ? t('Saving thread before stop is available') : t('Stop')"
-            :title="isStopPending ? t('Saving thread before stop is available') : t('Stop')"
+            :aria-label="isInterruptingTurn ? '正在停止，等待确认' : isStopPending ? t('Saving thread before stop is available') : t('Stop')"
+            :title="isInterruptingTurn ? '正在停止，等待确认' : isStopPending ? t('Saving thread before stop is available') : t('Stop')"
             :disabled="disabled || !activeThreadId || isInterruptingTurn || isStopPending || controlReadOnly"
             @click="onInterrupt"
           >
-            <span v-if="isStopPending" class="thread-composer-stop-spinner" aria-hidden="true" />
+            <span v-if="isStopPending || isInterruptingTurn" class="thread-composer-stop-spinner" aria-hidden="true" />
             <IconTablerPlayerStopFilled v-else class="thread-composer-stop-icon" />
           </button>
           <button
@@ -1886,9 +1886,19 @@ function applySlashMention(suggestion: ComposerSlashSuggestion): void {
     draft.value = `${before}${after}`.trimEnd()
     isGoalModeSelected.value = !isGoalModeSelected.value
     if (isGoalModeSelected.value && isPlanModeSelected.value) toggleCollaborationMode()
-  } else {
+  } else if (suggestion.name === 'plan') {
     draft.value = `${before}${after}`.trimEnd()
     toggleCollaborationMode()
+  } else {
+    const inserted = `/${suggestion.name} `
+    draft.value = `${before}${inserted}${after}`
+    const selectionIndex = before.length + inserted.length
+    closeSlashMention()
+    nextTick(() => {
+      input?.focus()
+      input?.setSelectionRange(selectionIndex, selectionIndex)
+    })
+    return
   }
 
   const selectionIndex = start

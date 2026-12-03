@@ -1,6 +1,6 @@
 {
-  "name": "Codex Web",
-  "short_name": "Codex Web",
+  "name": "codex-web",
+  "short_name": "codex-web",
   "description": "A lightweight web interface for Codex that can be installed like an app in Chrome.",
   "start_url": "/",
   "scope": "/",

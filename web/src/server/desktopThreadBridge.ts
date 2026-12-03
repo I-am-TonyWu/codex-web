@@ -92,7 +92,8 @@ export class DesktopIpcClient {
   close() { this.socket?.destroy() }
 }
 
-type Attached = { owner: string; state: Row | null; revision: number; previousTurns: Row[]; touchedAt: number; submission?: { turnId: string | null; previousIds: string[] }; timer?: ReturnType<typeof setTimeout> }
+type PublishedTurn = { sourceItems: Row[]; snapshot: Row }
+type Attached = { owner: string; connectionId: string; state: Row | null; revision: number; previousTurns: Map<string, PublishedTurn>; touchedAt: number; submission?: { turnId: string | null; previousIds: string[] }; timer?: ReturnType<typeof setTimeout> }
 type PendingApproval = { id: number; method: string; params: Row; receivedAtIso: string; originalId: unknown; owner: string; threadId: string; nativeMethod: string }
 
 export function desktopTurns(state: Row): Row[] {
@@ -106,18 +107,36 @@ export function desktopTurns(state: Row): Row[] {
   }))
 }
 
-/** Apply only ordinary JSON patches. Reject prototype access and invalid paths before mutation. */
+/** Apply only ordinary JSON patches via copy-on-write path cloning. Reject prototype access and invalid paths before mutation. */
 export function applyDesktopPatches(state: Row, patches: unknown): Row {
   if (!Array.isArray(patches)) throw new Error('desktop-invalid-patches')
-  const next = structuredClone(state)
+  if (patches.length === 0) return { ...state }
+
+  const clonedContainers = new WeakSet<object>()
+  const cloneContainer = <T extends object>(value: T): T => {
+    if (clonedContainers.has(value)) return value
+    const copy = (Array.isArray(value) ? value.slice() : { ...value }) as T
+    clonedContainers.add(copy)
+    return copy
+  }
+
+  const next = cloneContainer(state)
   for (const patch of patches) {
     if (!Array.isArray(patch.path) || !['add', 'replace', 'remove'].includes(patch.op)) throw new Error('desktop-invalid-patch')
     const path = patch.path as Array<string | number>
     if (!path.length || path.some(key => !['string', 'number'].includes(typeof key) || ['__proto__', 'constructor', 'prototype'].includes(String(key)))) throw new Error('desktop-invalid-patch-path')
     let parent: any = next
-    for (const key of path.slice(0, -1)) {
+    for (let i = 0; i < path.length - 1; i += 1) {
+      const key = path[i]!
       if (!parent || typeof parent !== 'object' || !Object.prototype.hasOwnProperty.call(parent, key)) throw new Error('desktop-missing-patch-path')
-      parent = parent[key]
+      const child = parent[key]
+      if (child && typeof child === 'object') {
+        const childClone = cloneContainer(child)
+        parent[key] = childClone
+        parent = childClone
+      } else {
+        parent = child
+      }
     }
     const key = path[path.length - 1]!
     if (!parent || typeof parent !== 'object') throw new Error('desktop-invalid-patch-parent')
@@ -142,10 +161,7 @@ export class DesktopThreadBridge {
   constructor(private emit: (event: Event) => void, private readonly ipc = new DesktopIpcClient(), private readonly enabled = process.platform === 'win32' && !process.env.CODEXUI_DISABLE_DESKTOP_BRIDGE) {
     ipc.onBroadcast = event => this.receive(event)
     ipc.onDisconnect = () => {
-      for (const [threadId, attached] of this.attached) {
-        attached.state = null; clearTimeout(attached.timer)
-        this.emit({ method: 'web/thread/desktopDisconnected', params: { threadId } })
-      }
+      for (const threadId of this.attached.keys()) this.disconnect(threadId)
     }
     this.idleTimer = setInterval(() => {
       for (const [id, attached] of this.attached) {
@@ -164,6 +180,7 @@ export class DesktopThreadBridge {
       || a.state.threadGoal?.status === 'active' || desktopTurns(a.state).some(t => t.status === 'inProgress'))
   }
   connected(threadId: string) { return !!this.attached.get(threadId)?.state }
+  connectionId(threadId: string) { return this.connected(threadId) ? this.attached.get(threadId)!.connectionId : null }
   async attach(threadId: string): Promise<boolean> {
     if (!this.enabled) return false
     if (this.connected(threadId)) { this.attached.get(threadId)!.touchedAt = Date.now(); return true }
@@ -184,13 +201,13 @@ export class DesktopThreadBridge {
       const owner = discovery.handledByClientId
       const settings = await this.ipc.request('thread-follower-read-model-settings', { conversationId: threadId }, owner)
       if (settings.result?.settings?.resumeState !== 'resumed') return false
-      const attached: Attached = { owner, state: null, revision: -1, previousTurns: [], touchedAt: Date.now() }
+      const attached: Attached = { owner, connectionId: randomUUID(), state: null, revision: -1, previousTurns: new Map(), touchedAt: Date.now() }
       this.attached.set(threadId, attached); this.ipc.follow(threadId, owner, true)
       const deadline = Date.now() + 2500
-      while (!attached.state && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25))
+      while (this.attached.get(threadId) === attached && !attached.state && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25))
+      if (this.attached.get(threadId) !== attached) return false
       if (!attached.state) {
-        this.detach(threadId)
-        this.emit({ method: 'web/thread/desktopDisconnected', params: { threadId } })
+        this.disconnect(threadId)
         return false
       }
       clearTimeout(attached.timer); attached.timer = undefined
@@ -205,8 +222,7 @@ export class DesktopThreadBridge {
   private receive(event: Row) {
     if (event.method === 'client-status-changed' && event.params?.status === 'disconnected') {
       for (const [threadId, attached] of this.attached) if (attached.owner === event.params.clientId) {
-        attached.state = null; clearTimeout(attached.timer); attached.timer = undefined
-        this.emit({ method: 'web/thread/desktopDisconnected', params: { threadId } })
+        this.disconnect(threadId)
       }
       return
     }
@@ -233,7 +249,11 @@ export class DesktopThreadBridge {
         const submitted = attached.submission, turns = desktopTurns(attached.state!)
         if (turns.some(t => submitted.turnId ? t.id === submitted.turnId : !submitted.previousIds.includes(t.id))) attached.submission = undefined
       }
-      if (firstSnapshot) attached.previousTurns = structuredClone(desktopTurns(attached.state!))
+      if (firstSnapshot) {
+        for (const turn of desktopTurns(attached.state!)) {
+          attached.previousTurns.set(turn.id, { sourceItems: turn.items, snapshot: structuredClone(turn) })
+        }
+      }
       this.syncApprovals(threadId, attached)
       if (!attached.timer) attached.timer = setTimeout(() => { attached.timer = undefined; this.publish(threadId, attached) }, 100)
     } catch {
@@ -262,25 +282,66 @@ export class DesktopThreadBridge {
   }
   private publish(threadId: string, attached: Attached) {
     if (!attached.state) return
-    const current = desktopTurns(attached.state), previous = new Map(attached.previousTurns.map(t => [t.id, t]))
+    const current = desktopTurns(attached.state)
+    const published = new Map<string, PublishedTurn>()
+    let changed = false
     for (const turn of current) {
-      const old = previous.get(turn.id)
-      if (!old) this.emit({ method: 'turn/started', params: { threadId, turn: { ...turn, items: [] } } })
-      const oldItems = new Map((old?.items ?? []).map((item: Row) => [item.id, item]))
-      for (const item of turn.items) {
-        const before = oldItems.get(item.id) as Row | undefined
+      const previous = attached.previousTurns.get(turn.id)
+      const old = previous?.snapshot
+      if (!old) {
+        changed = true
+        this.emit({ method: 'turn/started', params: { threadId, turn: { ...turn, items: [] } } })
+      }
+      // Copy-on-write patches keep untouched item arrays identical.
+      const itemsChanged = previous?.sourceItems !== turn.items
+      const oldItems = itemsChanged ? new Map((old?.items ?? []).map((item: Row) => [item.id, item])) : null
+      for (const item of itemsChanged ? turn.items : []) {
+        const before = oldItems?.get(item.id) as Row | undefined
         if (JSON.stringify(item) === JSON.stringify(before)) continue
+        changed = true
         if (item.type === 'reasoning') {
           for (const [summaryIndex, text] of (item.summary ?? []).entries()) {
             const oldText = before?.summary?.[summaryIndex] ?? ''
             if (typeof text === 'string' && text.startsWith(oldText) && text.length > oldText.length) this.emit({ method: 'item/reasoning/summaryTextDelta', params: { threadId, turnId: turn.id, itemId: item.id, summaryIndex, delta: text.slice(oldText.length) } })
           }
+        } else if (item.type === 'agentMessage' || item.type === 'plan') {
+          const oldText = typeof before?.text === 'string' ? before.text : ''
+          const newText = typeof item.text === 'string' ? item.text : ''
+          if (!before && item.status === 'inProgress') {
+            this.emit({ method: 'item/started', params: { threadId, turnId: turn.id, item: { ...item, text: '' } } })
+          }
+          if (newText.startsWith(oldText)) {
+            if (newText.length > oldText.length && item.status === 'inProgress') {
+              this.emit({ method: item.type === 'plan' ? 'item/plan/delta' : 'item/agentMessage/delta', params: { threadId, turnId: turn.id, itemId: item.id, delta: newText.slice(oldText.length) } })
+            }
+            if (item.status === 'inProgress') continue
+          }
+        } else if (item.type === 'commandExecution') {
+          const oldOut = typeof before?.aggregatedOutput === 'string' ? before.aggregatedOutput : ''
+          const newOut = typeof item.aggregatedOutput === 'string' ? item.aggregatedOutput : ''
+          if (!before && item.status === 'inProgress') {
+            this.emit({ method: 'item/started', params: { threadId, turnId: turn.id, item: { ...item, aggregatedOutput: '' } } })
+          }
+          if (newOut.startsWith(oldOut)) {
+            if (newOut.length > oldOut.length && item.status === 'inProgress') {
+              this.emit({ method: 'item/commandExecution/outputDelta', params: { threadId, turnId: turn.id, itemId: item.id, delta: newOut.slice(oldOut.length) } })
+            }
+            if (item.status === 'inProgress') continue
+          }
         }
         this.emit({ method: item.status === 'inProgress' ? 'item/started' : 'item/completed', params: { threadId, turnId: turn.id, item } })
       }
-      if (turn.status !== 'inProgress' && (!old || old.status === 'inProgress')) this.emit({ method: 'turn/completed', params: { threadId, turn } })
+      if (turn.status !== 'inProgress' && (!old || old.status === 'inProgress')) {
+        changed = true
+        this.emit({ method: 'turn/completed', params: { threadId, turn } })
+      }
+      published.set(turn.id, {
+        sourceItems: turn.items,
+        snapshot: itemsChanged ? structuredClone(turn) : { ...turn, items: old!.items },
+      })
     }
-    attached.previousTurns = structuredClone(current)
+    if (changed) attached.touchedAt = Date.now()
+    attached.previousTurns = published
     this.emit({ method: 'web/thread/desktopUpdated', params: { threadId, status: attached.submission ? { type: 'active', activeFlags: [] } : attached.state.threadRuntimeStatus,
       turnId: attached.submission?.turnId ?? current.find(t => t.status === 'inProgress')?.id ?? null, executionSource: 'desktop' } })
   }
@@ -355,8 +416,12 @@ export class DesktopThreadBridge {
       this.approvals.delete(key); this.emit({ method: 'server/request/resolved', params: { id: approval.id, threadId, method: approval.method } })
     }
   }
+  private disconnect(threadId: string) {
+    this.detach(threadId)
+    this.emit({ method: 'web/thread/desktopDisconnected', params: { threadId } })
+  }
   reset() {
-    for (const id of [...this.attached.keys()]) { this.detach(id); this.emit({ method: 'web/thread/desktopDisconnected', params: { threadId: id } }) }
+    for (const id of this.attached.keys()) this.disconnect(id)
     this.ipc.close()
   }
   close() { clearInterval(this.idleTimer); this.reset() }

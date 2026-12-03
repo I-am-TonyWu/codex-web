@@ -7,10 +7,17 @@ const skills = [
 ]
 
 describe('composerSlashMentions', () => {
-  it('shows /goal and /plan before skills for an empty slash query', () => {
+  it('shows slash commands before skills for an empty slash query', () => {
     expect(filterComposerSlashSuggestions(skills, '').map((item) => item.kind === 'command' ? `/${item.name}` : `/${item.skill.name}`)).toEqual([
       '/goal',
       '/plan',
+      '/compact',
+      '/schedule',
+      '/browser',
+      '/grill-me',
+      '/teamwork',
+      '/learn',
+      '/boost',
       '/browser-use',
       '/openai-docs',
     ])
@@ -18,12 +25,12 @@ describe('composerSlashMentions', () => {
 
   it('filters commands and skills by the slash query', () => {
     expect(filterComposerSlashSuggestions(skills, 'go')).toEqual([
-      { kind: 'command', name: 'goal', description: 'Set or manage the goal for this thread' },
+      { kind: 'command', name: 'goal', description: '长时间运行任务直至达成目标' },
     ])
     expect(filterComposerSlashSuggestions(skills, 'pl')).toEqual([
-      { kind: 'command', name: 'plan', description: 'Toggle plan mode for this thread' },
+      { kind: 'command', name: 'plan', description: '分步计划模式' },
     ])
-    expect(filterComposerSlashSuggestions(skills, 'browser').map((item) => item.kind === 'skill' ? item.skill.name : item.name)).toEqual(['browser-use'])
+    expect(filterComposerSlashSuggestions(skills, 'browser').map((item) => item.kind === 'skill' ? item.skill.name : item.name)).toEqual(['browser', 'browser-use'])
   })
 
   it('matches skill descriptions and paths', () => {

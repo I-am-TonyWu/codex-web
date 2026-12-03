@@ -5,45 +5,12 @@ import { mkdir, rm, stat, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
+import { parseReviewSnapshotFiles, type ReviewSnapshotFile } from './reviewDiffParser.js'
 
 type ReviewScope = 'workspace' | 'baseBranch' | 'commit'
 type ReviewWorkspaceView = 'unstaged' | 'staged'
 type ReviewAction = 'stage' | 'unstage' | 'revert'
 type ReviewActionLevel = 'all' | 'file' | 'hunk'
-
-type ReviewDiffLine = {
-  key: string
-  kind: 'meta' | 'hunk' | 'add' | 'remove' | 'context'
-  text: string
-  oldLine: number | null
-  newLine: number | null
-}
-
-type ReviewSnapshotHunk = {
-  id: string
-  header: string
-  patch: string
-  addedLineCount: number
-  removedLineCount: number
-  oldStart: number | null
-  oldLineCount: number
-  newStart: number | null
-  newLineCount: number
-  lines: ReviewDiffLine[]
-}
-
-type ReviewSnapshotFile = {
-  id: string
-  path: string
-  absolutePath: string
-  previousPath: string | null
-  previousAbsolutePath: string | null
-  operation: 'add' | 'delete' | 'update' | 'rename'
-  addedLineCount: number
-  removedLineCount: number
-  diff: string
-  hunks: ReviewSnapshotHunk[]
-}
 
 type ReviewSnapshot = {
   cwd: string
@@ -428,17 +395,22 @@ async function buildWorkspaceDiffSummary(repoRoot: string, workspaceView: Review
   }
 
   let summary: ReviewSummary = { fileCount: 0, addedLineCount: 0, removedLineCount: 0 }
-  try {
-    const output = await runCommandCapture('git', ['diff', '--no-ext-diff', '--find-renames', '--numstat'], { cwd: repoRoot })
-    summary = addReviewSummary(summary, parseNumstatSummary(output))
-  } catch (error) {
-    if (!isMissingHeadError(error)) {
+  const [trackedOutput, untrackedPaths] = await Promise.all([
+    runCommandCapture('git', ['diff', '--no-ext-diff', '--find-renames', '--numstat'], { cwd: repoRoot }).catch((error) => {
+      if (isMissingHeadError(error)) return ''
       throw error
-    }
+    }),
+    listUntrackedPaths(repoRoot),
+  ])
+  if (trackedOutput) {
+    summary = addReviewSummary(summary, parseNumstatSummary(trackedOutput))
   }
 
-  for (const path of await listUntrackedPaths(repoRoot)) {
-    summary = addReviewSummary(summary, await summarizeUntrackedFile(repoRoot, path))
+  const untrackedSummaries = await Promise.all(
+    untrackedPaths.map((path) => summarizeUntrackedFile(repoRoot, path)),
+  )
+  for (const item of untrackedSummaries) {
+    summary = addReviewSummary(summary, item)
   }
   return summary
 }
@@ -455,17 +427,16 @@ async function buildWorkspaceDiff(repoRoot: string, workspaceView: ReviewWorkspa
     }
   }
 
-  let trackedDiff = ''
-  try {
-    trackedDiff = await runCommandCapture('git', ['diff', '--no-ext-diff', '--find-renames', '--patch'], { cwd: repoRoot })
-  } catch (error) {
-    if (!isMissingHeadError(error)) {
+  const [trackedDiff, untrackedPaths] = await Promise.all([
+    runCommandCapture('git', ['diff', '--no-ext-diff', '--find-renames', '--patch'], { cwd: repoRoot }).catch((error) => {
+      if (isMissingHeadError(error)) return ''
       throw error
-    }
-  }
+    }),
+    listUntrackedPaths(repoRoot),
+  ])
 
   const untrackedDiffs = await Promise.all(
-    (await listUntrackedPaths(repoRoot)).map(async (path) => await diffUntrackedFile(repoRoot, path)),
+    untrackedPaths.map(async (path) => await diffUntrackedFile(repoRoot, path)),
   )
 
   return [trackedDiff, ...untrackedDiffs]
@@ -503,262 +474,6 @@ async function buildCommitDiff(repoRoot: string, commitSha: string): Promise<{ d
     { cwd: repoRoot },
   )
   return { diffText, commitSha: resolvedSha }
-}
-
-function normalizeDiffPath(value: string): string | null {
-  const trimmed = value.trim()
-  if (!trimmed || trimmed === '/dev/null') return null
-  if (trimmed.startsWith('a/') || trimmed.startsWith('b/')) {
-    return trimmed.slice(2)
-  }
-  return trimmed
-}
-
-function filePathFromDiffHeader(line: string, side: 'old' | 'new'): string | null {
-  const prefix = side === 'old' ? '--- ' : '+++ '
-  if (!line.startsWith(prefix)) return null
-  return normalizeDiffPath(line.slice(prefix.length))
-}
-
-function parseDiffGitLine(line: string): { oldPath: string | null; newPath: string | null } {
-  const match = line.match(/^diff --git a\/(.+?) b\/(.+)$/u)
-  if (!match) return { oldPath: null, newPath: null }
-  return {
-    oldPath: normalizeDiffPath(`a/${match[1]}`),
-    newPath: normalizeDiffPath(`b/${match[2]}`),
-  }
-}
-
-function buildReviewDiffLines(fileId: string, hunkId: string, lines: string[]): {
-  addedLineCount: number
-  removedLineCount: number
-  lines: ReviewDiffLine[]
-} {
-  const output: ReviewDiffLine[] = []
-  let addedLineCount = 0
-  let removedLineCount = 0
-  let oldLine: number | null = null
-  let newLine: number | null = null
-
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index] ?? ''
-    if (index === 0) {
-      const match = line.match(/^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/u)
-      if (match) {
-        oldLine = Number(match[1])
-        newLine = Number(match[3])
-      }
-      output.push({
-        key: `${fileId}:${hunkId}:header`,
-        kind: 'hunk',
-        text: line,
-        oldLine: null,
-        newLine: null,
-      })
-      continue
-    }
-
-    if (line.startsWith('+') && !line.startsWith('+++')) {
-      output.push({
-        key: `${fileId}:${hunkId}:add:${index}`,
-        kind: 'add',
-        text: line.slice(1),
-        oldLine: null,
-        newLine,
-      })
-      addedLineCount += 1
-      newLine = newLine === null ? null : newLine + 1
-      continue
-    }
-
-    if (line.startsWith('-') && !line.startsWith('---')) {
-      output.push({
-        key: `${fileId}:${hunkId}:remove:${index}`,
-        kind: 'remove',
-        text: line.slice(1),
-        oldLine,
-        newLine: null,
-      })
-      removedLineCount += 1
-      oldLine = oldLine === null ? null : oldLine + 1
-      continue
-    }
-
-    if (line.startsWith('\\')) {
-      output.push({
-        key: `${fileId}:${hunkId}:meta:${index}`,
-        kind: 'meta',
-        text: line,
-        oldLine: null,
-        newLine: null,
-      })
-      continue
-    }
-
-    output.push({
-      key: `${fileId}:${hunkId}:context:${index}`,
-      kind: 'context',
-      text: line.startsWith(' ') ? line.slice(1) : line,
-      oldLine,
-      newLine,
-    })
-    oldLine = oldLine === null ? null : oldLine + 1
-    newLine = newLine === null ? null : newLine + 1
-  }
-
-  return { addedLineCount, removedLineCount, lines: output }
-}
-
-function parseDiffBlocks(diffText: string): string[][] {
-  const normalized = diffText.replace(/\r\n/g, '\n').trim()
-  if (!normalized) return []
-
-  const blocks: string[][] = []
-  let current: string[] = []
-  for (const line of normalized.split('\n')) {
-    if (line.startsWith('diff --git ')) {
-      if (current.length > 0) {
-        blocks.push(current)
-      }
-      current = [line]
-      continue
-    }
-    if (current.length > 0) {
-      current.push(line)
-    }
-  }
-  if (current.length > 0) {
-    blocks.push(current)
-  }
-  return blocks
-}
-
-function serializePatch(lines: string[]): string {
-  if (lines.length === 0) return ''
-  return `${lines.join('\n')}\n`
-}
-
-function parseReviewSnapshotFile(repoRoot: string, blockLines: string[], fileIndex: number): ReviewSnapshotFile | null {
-  if (blockLines.length === 0) return null
-
-  let oldPath: string | null = null
-  let newPath: string | null = null
-  let renameFrom: string | null = null
-  let renameTo: string | null = null
-  let operation: ReviewSnapshotFile['operation'] = 'update'
-
-  const firstHunkIndex = blockLines.findIndex((line) => line.startsWith('@@ '))
-  const headerLines = firstHunkIndex >= 0 ? blockLines.slice(0, firstHunkIndex) : [...blockLines]
-
-  for (const line of headerLines) {
-    if (line.startsWith('diff --git ')) {
-      const parsed = parseDiffGitLine(line)
-      oldPath = parsed.oldPath ?? oldPath
-      newPath = parsed.newPath ?? newPath
-      continue
-    }
-    if (line.startsWith('rename from ')) {
-      renameFrom = normalizeDiffPath(line.slice('rename from '.length))
-      operation = 'rename'
-      continue
-    }
-    if (line.startsWith('rename to ')) {
-      renameTo = normalizeDiffPath(line.slice('rename to '.length))
-      operation = 'rename'
-      continue
-    }
-    if (line.startsWith('new file mode ')) {
-      operation = 'add'
-      continue
-    }
-    if (line.startsWith('deleted file mode ')) {
-      operation = 'delete'
-      continue
-    }
-    const headerOldPath = filePathFromDiffHeader(line, 'old')
-    if (headerOldPath !== null) {
-      oldPath = headerOldPath
-      continue
-    }
-    const headerNewPath = filePathFromDiffHeader(line, 'new')
-    if (headerNewPath !== null) {
-      newPath = headerNewPath
-    }
-  }
-
-  const previousPath = renameFrom ?? oldPath
-  const resolvedPath = renameTo ?? newPath ?? oldPath
-  if (!resolvedPath) return null
-
-  if (operation === 'update') {
-    if (!previousPath) {
-      operation = 'add'
-    } else if (!newPath) {
-      operation = 'delete'
-    }
-  }
-
-  const hunks: ReviewSnapshotHunk[] = []
-  if (firstHunkIndex >= 0) {
-    let currentHunk: string[] = []
-    let hunkCounter = 0
-    const flushHunk = () => {
-      if (currentHunk.length === 0) return
-      const header = currentHunk[0] ?? ''
-      const match = header.match(/^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/u)
-      const hunkId = `review-hunk:${fileIndex}:${hunkCounter}`
-      const rendered = buildReviewDiffLines(`review-file:${fileIndex}`, hunkId, currentHunk)
-      hunks.push({
-        id: hunkId,
-        header,
-        patch: serializePatch([...headerLines, ...currentHunk]),
-        addedLineCount: rendered.addedLineCount,
-        removedLineCount: rendered.removedLineCount,
-        oldStart: match ? Number(match[1]) : null,
-        oldLineCount: match ? Number(match[2] ?? '1') : 0,
-        newStart: match ? Number(match[3]) : null,
-        newLineCount: match ? Number(match[4] ?? '1') : 0,
-        lines: rendered.lines,
-      })
-      currentHunk = []
-      hunkCounter += 1
-    }
-
-    for (let index = firstHunkIndex; index < blockLines.length; index += 1) {
-      const line = blockLines[index] ?? ''
-      if (line.startsWith('@@ ')) {
-        flushHunk()
-        currentHunk = [line]
-        continue
-      }
-      if (currentHunk.length > 0) {
-        currentHunk.push(line)
-      }
-    }
-    flushHunk()
-  }
-
-  const addedLineCount = hunks.reduce((sum, hunk) => sum + hunk.addedLineCount, 0)
-  const removedLineCount = hunks.reduce((sum, hunk) => sum + hunk.removedLineCount, 0)
-
-  return {
-    id: `review-file:${fileIndex}`,
-    path: resolvedPath,
-    absolutePath: join(repoRoot, resolvedPath),
-    previousPath: previousPath && previousPath !== resolvedPath ? previousPath : null,
-    previousAbsolutePath: previousPath && previousPath !== resolvedPath ? join(repoRoot, previousPath) : null,
-    operation,
-    addedLineCount,
-    removedLineCount,
-    diff: serializePatch(blockLines),
-    hunks,
-  }
-}
-
-function parseReviewSnapshotFiles(repoRoot: string, diffText: string): ReviewSnapshotFile[] {
-  return parseDiffBlocks(diffText)
-    .map((block, index) => parseReviewSnapshotFile(repoRoot, block, index))
-    .filter((entry): entry is ReviewSnapshotFile => entry !== null)
 }
 
 async function buildReviewSnapshot(

@@ -211,7 +211,7 @@ namespace CodexWebTray {
         void UpdateUi() {
             if (closing) return;
             Lamp state = monitor.State;
-            var icon=icons[(int)(monitor.Desktop?state:Lamp.Paused)*4+(int)(openCodeWorking?Lamp.Waiting:openCode.State)];
+            var icon=icons[(int)state*4+(int)(openCodeWorking?Lamp.Waiting:openCode.State)];
             tray.Icon = icon;
             string brief = state == Lamp.Healthy ? "网页服务正常" : state == Lamp.Waiting ? "等待 Codex 启动" : state == Lamp.Paused ? "服务已手动关闭" : "服务异常或正在启动";
             tray.Text = Tooltip();
@@ -219,12 +219,12 @@ namespace CodexWebTray {
             open.Enabled = true;
             start.Enabled = !monitor.Enabled;
             stop.Enabled = monitor.Enabled;
-            retry.Enabled = monitor.Desktop;
+            retry.Enabled = monitor.CanRun;
             startup.Checked = Startup.Enabled;
             if (panel != null && !panel.IsDisposed) {
                 panel.Icon = icon;
-                panelStatus.Text = "Codex · "+brief; panelStatus.ForeColor = Icons.ColorFor(monitor.Desktop?state:Lamp.Paused);
-                panelDetail.Text = state == Lamp.Healthy ? "Codex 已连接 · 每 3 秒自动检测" : monitor.Detail;
+                panelStatus.Text = "Codex · "+brief; panelStatus.ForeColor = Icons.ColorFor(state);
+                panelDetail.Text = monitor.Desktop && state == Lamp.Healthy ? "Codex 已连接 · 每 3 秒自动检测" : monitor.Detail;
                 panelStartup.Checked = Startup.Enabled;
                 panelOpen.Enabled = state==Lamp.Healthy;
                 panelStart.Enabled = start.Enabled;
@@ -371,7 +371,7 @@ namespace CodexWebTray {
     }
 
     internal static class Program {
-        internal const string Version = "1.6.2";
+        internal const string Version = "1.8.0";
         internal static readonly string PipeName = "CodexWebTray-" + WindowsIdentity.GetCurrent().User.Value + "-" + Process.GetCurrentProcess().SessionId;
         internal static string Send(string command) {
             using (var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.Asynchronous)) {

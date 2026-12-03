@@ -5,6 +5,7 @@ export default defineConfig({
   outDir: 'dist-cli',
   format: 'esm',
   target: 'node24',
+  removeNodeProtocol: false,
   sourcemap: true,
   clean: true,
   banner: {

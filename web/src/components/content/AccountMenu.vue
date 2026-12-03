@@ -13,7 +13,7 @@
       <p v-if="error" class="account-menu-error">{{ error }}</p>
 
       <p v-if="accounts.length === 0" class="account-menu-empty">
-        No saved accounts yet. Run `codex login`, then click reload.
+        {{ t('No saved accounts yet. Click reload to refresh.') }}
       </p>
 
       <div v-else class="account-menu-list">
@@ -46,6 +46,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import type { UiAccountEntry } from '../../types/codex'
+import { useUiLanguage } from '../../composables/useUiLanguage'
+
+const { t } = useUiLanguage()
 
 const props = defineProps<{
   accounts: UiAccountEntry[]

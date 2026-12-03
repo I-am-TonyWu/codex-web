@@ -1,4 +1,5 @@
-import { conversationStates, recheckWriterControl } from '../api/conversationControl'
+import { compareThreadRecency } from '../utils/threadRecency'
+import { conversationStates, recheckWriterControl, refreshControl, pendingSendByThreadId, checkPendingSend } from '../api/conversationControl'
 import type { ZenModelMetadata } from '../types/zenModels'
 import { computed, ref, watch } from 'vue'
 import {
@@ -40,6 +41,8 @@ import {
   startThread,
   subscribeCodexNotifications,
   startThreadTurn,
+  steerThreadTurn,
+  steerQueuedTurn,
   type RpcNotification,
   type SkillInfo,
   type ThreadQueueState,
@@ -67,16 +70,56 @@ import type {
   UiTokenUsageBreakdown,
   UiThread,
 } from '../types/codex'
-import { getPathParent, isProjectlessChatPath, normalizePathForUi, normalizePathForComparison, toProjectName } from '../pathUtils.js'
+import { getPathParent, isProjectlessChatPath, normalizePathForComparison, normalizePathForUi, toProjectName } from '../pathUtils.js'
+import {
+  addWorkspaceRootPlaceholderGroups,
+  areGroupArraysEqual,
+  areThreadFieldsEqual,
+  buildWorkspaceRootsProjectOrderState,
+  collectDuplicateProjectLeafNames,
+  collectWorkspaceRootPathsForProjectRemoval,
+  disambiguateProjectGroupsByCwd,
+  filterGroupsByWorkspaceRoots,
+  findAdjacentThreadId,
+  flattenThreads,
+  getRemoteProjectById,
+  getRemoteProjectDisplayName,
+  getWorkspaceProjectOrderNames,
+  getWorkspaceProjectOrderPaths,
+  groupThreadsByDesktopProjects,
+  isProjectlessGroup,
+  isThreadUnreadByLastRead,
+  matchesWorkspaceRootProject,
+  mergeIncomingWithLocalInProgressThreads,
+  mergeThreadGroups,
+  orderGroupsByWorkspaceProjectOrder,
+  removeThreadFromGroups,
+  toProjectNameFromWorkspaceRoot,
+} from './threadGrouping'
 
-function flattenThreads(groups: UiProjectGroup[]): UiThread[] {
-  return groups.flatMap((group) => group.threads)
+export {
+  buildWorkspaceRootsProjectOrderState,
+  collectWorkspaceRootPathsForProjectRemoval,
+  filterGroupsByWorkspaceRoots,
+  findAdjacentThreadId,
+  groupThreadsByDesktopProjects,
+  isThreadUnreadByLastRead,
+  removeThreadFromGroups,
 }
 
-export function findAdjacentThreadId(threads: UiThread[], threadId: string): string {
-  const targetIndex = threads.findIndex((thread) => thread.id === threadId)
-  if (targetIndex < 0) return ''
-  return threads[targetIndex + 1]?.id ?? threads[targetIndex - 1]?.id ?? ''
+function toOptimisticThreadTitle(message: string): string {
+  const firstLine = message
+    .split('\n')
+    .map((line) => line.trim())
+    .find((line) => line.length > 0)
+
+  if (!firstLine) return 'Untitled thread'
+  return firstLine.slice(0, 80)
+}
+
+function toForkedThreadTitle(title: string): string {
+  const normalizedTitle = title.trim() || 'Untitled thread'
+  return /^fork:\s+/iu.test(normalizedTitle) ? normalizedTitle : `Fork: ${normalizedTitle}`
 }
 
 const READ_STATE_STORAGE_KEY = 'codex-web-local.thread-read-state.v1'
@@ -94,6 +137,8 @@ const NEW_THREAD_COLLABORATION_MODE_CONTEXT = '__new-thread__'
 const NEW_THREAD_PROVIDER_MODEL_CONTEXT_PREFIX = '__new-thread-provider__::'
 const EVENT_SYNC_DEBOUNCE_MS = 220
 const BACKGROUND_THREAD_PAGINATION_DELAY_MS = 10_000
+const THREAD_STATUS_SYNC_INTERVAL_MS = 5000
+const STREAM_PROTECTION_TTL_MS = 12_000
 const RATE_LIMIT_REFRESH_DEBOUNCE_MS = 500
 const TURN_START_FOLLOW_UP_SYNC_DELAY_MS = 3000
 const RECENT_THREAD_MESSAGE_LOAD_REUSE_MS = 2000
@@ -151,23 +196,6 @@ function loadUnreadCutoffIso(): string {
 function saveUnreadCutoffIso(cutoffIso: string): void {
   if (typeof window === 'undefined') return
   window.localStorage.setItem(UNREAD_CUTOFF_STORAGE_KEY, cutoffIso)
-}
-
-function isThreadUpdatedAfterCutoff(updatedAtIso: string, cutoffIso: string): boolean {
-  if (!updatedAtIso || !cutoffIso) return false
-  const updatedAtMs = new Date(updatedAtIso).getTime()
-  const cutoffMs = new Date(cutoffIso).getTime()
-  if (!Number.isFinite(updatedAtMs) || !Number.isFinite(cutoffMs)) return false
-  return updatedAtMs > cutoffMs
-}
-
-export function isThreadUnreadByLastRead(
-  updatedAtIso: string,
-  threadReadStateIso: string | undefined,
-  unreadCutoffIso: string,
-): boolean {
-  const effectiveLastReadIso = threadReadStateIso ?? unreadCutoffIso
-  return isThreadUpdatedAfterCutoff(updatedAtIso, effectiveLastReadIso)
 }
 
 function normalizeCollaborationMode(value: unknown): CollaborationModeKind {
@@ -945,509 +973,12 @@ function omitKeys<TValue>(record: Record<string, TValue>, keys: Set<string>): Re
   return changed ? next : record
 }
 
-function areThreadFieldsEqual(first: UiThread, second: UiThread): boolean {
-  return (
-    first.id === second.id &&
-    first.title === second.title &&
-    first.projectName === second.projectName &&
-    first.projectMembership === second.projectMembership &&
-    first.cwd === second.cwd &&
-    first.createdAtIso === second.createdAtIso &&
-    first.updatedAtIso === second.updatedAtIso &&
-    first.preview === second.preview &&
-    first.unread === second.unread &&
-    first.inProgress === second.inProgress &&
-    first.pendingRequestState === second.pendingRequestState
-  )
-}
-
-function areThreadArraysEqual(first: UiThread[], second: UiThread[]): boolean {
-  if (first.length !== second.length) return false
-  for (let index = 0; index < first.length; index += 1) {
-    if (first[index] !== second[index]) return false
-  }
-  return true
-}
-
-function areGroupArraysEqual(first: UiProjectGroup[], second: UiProjectGroup[]): boolean {
-  if (first.length !== second.length) return false
-  for (let index = 0; index < first.length; index += 1) {
-    if (first[index] !== second[index]) return false
-  }
-  return true
-}
-
 function pruneThreadStateMap<T>(stateMap: Record<string, T>, threadIds: Set<string>): Record<string, T> {
   const nextEntries = Object.entries(stateMap).filter(([threadId]) => threadIds.has(threadId))
   if (nextEntries.length === Object.keys(stateMap).length) {
     return stateMap
   }
   return Object.fromEntries(nextEntries) as Record<string, T>
-}
-
-export function removeThreadFromGroups(groups: UiProjectGroup[], threadId: string): UiProjectGroup[] {
-  const normalizedThreadId = threadId.trim()
-  if (!normalizedThreadId) return groups
-
-  let changed = false
-  const nextGroups: UiProjectGroup[] = []
-
-  for (const group of groups) {
-    const nextThreads = group.threads.filter((thread) => thread.id !== normalizedThreadId)
-    const removedFromGroup = nextThreads.length !== group.threads.length
-    if (removedFromGroup) {
-      changed = true
-    }
-    if (nextThreads.length > 0) {
-      nextGroups.push(removedFromGroup ? { ...group, threads: nextThreads } : group)
-    } else if (group.threads.length === 0) {
-      nextGroups.push(group)
-    }
-  }
-
-  return changed ? nextGroups : groups
-}
-
-function mergeThreadGroups(
-  previous: UiProjectGroup[],
-  incoming: UiProjectGroup[],
-): UiProjectGroup[] {
-  const previousGroupsByName = new Map(previous.map((group) => [group.projectName, group]))
-  const mergedGroups: UiProjectGroup[] = incoming.map((incomingGroup) => {
-    const previousGroup = previousGroupsByName.get(incomingGroup.projectName)
-    const previousThreadsById = new Map(previousGroup?.threads.map((thread) => [thread.id, thread]) ?? [])
-
-    const mergedThreads = incomingGroup.threads.map((incomingThread) => {
-      const previousThread = previousThreadsById.get(incomingThread.id)
-      if (previousThread && areThreadFieldsEqual(previousThread, incomingThread)) {
-        return previousThread
-      }
-      return incomingThread
-    })
-
-    if (
-      previousGroup &&
-      previousGroup.projectName === incomingGroup.projectName &&
-      areThreadArraysEqual(previousGroup.threads, mergedThreads)
-    ) {
-      return previousGroup
-    }
-
-    return {
-      projectName: incomingGroup.projectName,
-      threads: mergedThreads,
-    }
-  })
-
-  return areGroupArraysEqual(previous, mergedGroups) ? previous : mergedGroups
-}
-
-function mergeIncomingWithLocalInProgressThreads(
-  previous: UiProjectGroup[],
-  incoming: UiProjectGroup[],
-  inProgressById: Record<string, boolean>,
-): UiProjectGroup[] {
-  const incomingThreadIds = new Set(flattenThreads(incoming).map((thread) => thread.id))
-  const localInProgressThreads = flattenThreads(previous).filter(
-    (thread) => inProgressById[thread.id] === true && !incomingThreadIds.has(thread.id),
-  )
-
-  if (localInProgressThreads.length === 0) {
-    return incoming
-  }
-
-  const incomingByProjectName = new Map(incoming.map((group) => [group.projectName, group]))
-  const merged: UiProjectGroup[] = incoming.map((group) => ({
-    projectName: group.projectName,
-    threads: [...group.threads],
-  }))
-
-  for (const thread of localInProgressThreads) {
-    const existingGroup = incomingByProjectName.get(thread.projectName)
-    if (existingGroup) {
-      const mergedGroupIndex = merged.findIndex((group) => group.projectName === thread.projectName)
-      if (mergedGroupIndex >= 0) {
-        merged[mergedGroupIndex] = {
-          projectName: merged[mergedGroupIndex].projectName,
-          threads: [thread, ...merged[mergedGroupIndex].threads],
-        }
-      }
-      continue
-    }
-
-    merged.push({
-      projectName: thread.projectName,
-      threads: [thread],
-    })
-  }
-
-  return merged
-}
-
-function toProjectNameFromWorkspaceRoot(value: string): string {
-  return toProjectName(value)
-}
-
-function getRemoteProjectHostLabel(hostId: string): string {
-  const normalized = hostId.trim()
-  if (!normalized) return ''
-  const separatorIndex = normalized.lastIndexOf(':')
-  return separatorIndex >= 0 ? normalized.slice(separatorIndex + 1) : normalized
-}
-
-function getRemoteProjectDisplayName(remoteProject: NonNullable<WorkspaceRootsState['remoteProjects']>[number]): string {
-  const label = remoteProject.label || toProjectName(remoteProject.remotePath) || remoteProject.id
-  const hostLabel = getRemoteProjectHostLabel(remoteProject.hostId)
-  return hostLabel ? `${label} ${hostLabel}` : label
-}
-
-function getRemoteProjectById(rootsState: WorkspaceRootsState | null): Map<string, NonNullable<WorkspaceRootsState['remoteProjects']>[number]> {
-  const remoteProjects = rootsState?.remoteProjects ?? []
-  return new Map(remoteProjects.map((project) => [project.id, project]))
-}
-
-function getWorkspaceProjectOrderPaths(rootsState: WorkspaceRootsState | null): string[] {
-  if (!rootsState) return []
-  if (rootsState.localProjects !== undefined) {
-    const ids = [...rootsState.localProjects.map((project) => project.id), ...(rootsState.remoteProjects ?? []).map((project) => project.id)]
-    return [...new Set([...rootsState.projectOrder.filter((id) => ids.includes(id)), ...ids])]
-  }
-  const savedRoots = new Set(rootsState.order)
-  const remoteProjectIds = new Set((rootsState.remoteProjects ?? []).map((project) => project.id))
-  const orderedRoots = rootsState.projectOrder.filter((item) => savedRoots.has(item) || remoteProjectIds.has(item))
-  for (const rootPath of rootsState.order) {
-    if (!orderedRoots.includes(rootPath)) orderedRoots.push(rootPath)
-  }
-  for (const remoteProjectId of remoteProjectIds) {
-    if (!orderedRoots.includes(remoteProjectId)) orderedRoots.push(remoteProjectId)
-  }
-  return orderedRoots
-}
-
-function getWorkspaceProjectOrderNames(
-  rootsState: WorkspaceRootsState | null,
-  duplicateLeafNames: Set<string>,
-): string[] {
-  const remoteProjectsById = getRemoteProjectById(rootsState)
-  return getWorkspaceProjectOrderPaths(rootsState).map((rootPath) => {
-    if (rootsState?.localProjects?.some((project) => project.id === rootPath)) return rootPath
-    if (remoteProjectsById.has(rootPath)) return rootPath
-    const normalizedRootPath = normalizePathForUi(rootPath).trim()
-    const leafName = toProjectNameFromWorkspaceRoot(normalizedRootPath)
-    return duplicateLeafNames.has(leafName) ? normalizedRootPath : leafName
-  })
-}
-
-function matchesWorkspaceRootProject(rootPath: string, projectName: string): boolean {
-  const normalizedRootPath = normalizePathForUi(rootPath).trim()
-  return normalizedRootPath === projectName || toProjectNameFromWorkspaceRoot(rootPath) === projectName
-}
-
-export function collectWorkspaceRootPathsForProjectRemoval(
-  rootsState: WorkspaceRootsState,
-  projectName: string,
-): Set<string> {
-  const removedRootPaths = new Set<string>()
-  const project = rootsState.localProjects?.find((item) => item.id === projectName)
-  if (project) return new Set(project.rootPaths)
-  for (const rootPath of rootsState.order) {
-    if (matchesWorkspaceRootProject(rootPath, projectName)) {
-      removedRootPaths.add(rootPath)
-    }
-  }
-  for (const rootPath of rootsState.active) {
-    if (matchesWorkspaceRootProject(rootPath, projectName)) {
-      removedRootPaths.add(rootPath)
-    }
-  }
-  for (const rootPath of Object.keys(rootsState.labels)) {
-    if (matchesWorkspaceRootProject(rootPath, projectName)) {
-      removedRootPaths.add(rootPath)
-    }
-  }
-  return removedRootPaths
-}
-
-export function buildWorkspaceRootsProjectOrderState(
-  rootsState: WorkspaceRootsState,
-  orderedProjectNames: string[],
-  groups: UiProjectGroup[],
-): Pick<WorkspaceRootsState, 'order' | 'active' | 'projectOrder'> {
-  const remoteProjectIds = new Set((rootsState.remoteProjects ?? []).map((project) => project.id))
-  const rootByProjectName = new Map<string, string>()
-  for (const rootPath of rootsState.order) {
-    const projectName = toProjectNameFromWorkspaceRoot(rootPath)
-    if (!rootByProjectName.has(projectName)) {
-      rootByProjectName.set(projectName, rootPath)
-    }
-  }
-  for (const group of groups) {
-    const cwd = group.threads[0]?.cwd?.trim() ?? ''
-    if (!cwd) continue
-    rootByProjectName.set(group.projectName, cwd)
-  }
-
-  const nextProjectOrder: string[] = []
-  const pushProjectOrderItem = (item: string): void => {
-    if (item && !nextProjectOrder.includes(item)) {
-      nextProjectOrder.push(item)
-    }
-  }
-
-  for (const projectName of orderedProjectNames) {
-    if (rootsState.localProjects?.some((project) => project.id === projectName)) {
-      pushProjectOrderItem(projectName)
-      continue
-    }
-    if (remoteProjectIds.has(projectName)) {
-      pushProjectOrderItem(projectName)
-      continue
-    }
-    const rootPath = rootByProjectName.get(projectName)
-    if (rootPath) {
-      pushProjectOrderItem(rootPath)
-    }
-  }
-  for (const item of getWorkspaceProjectOrderPaths(rootsState)) {
-    pushProjectOrderItem(item)
-  }
-
-  const nextOrder = nextProjectOrder.filter((item) => rootsState.order.includes(item))
-  for (const rootPath of rootsState.order) {
-    if (!nextOrder.includes(rootPath)) {
-      nextOrder.push(rootPath)
-    }
-  }
-
-  const nextActive = rootsState.active.filter((rootPath) => nextOrder.includes(rootPath))
-  if (nextActive.length === 0 && nextOrder.length > 0) {
-    nextActive.push(nextOrder[0])
-  }
-
-  return {
-    order: nextOrder,
-    active: nextActive,
-    projectOrder: nextProjectOrder,
-  }
-}
-
-function orderGroupsByWorkspaceProjectOrder(
-  groups: UiProjectGroup[],
-  rootsState: WorkspaceRootsState | null,
-  duplicateLeafNames: Set<string>,
-): UiProjectGroup[] {
-  const order = getWorkspaceProjectOrderNames(rootsState, duplicateLeafNames)
-  if (order.length === 0) return groups
-  const orderIndexByName = new Map(order.map((name, index) => [name, index]))
-  return [...groups].sort((first, second) => {
-    if (isProjectlessGroup(first) || isProjectlessGroup(second)) return 0
-    const firstIndex = orderIndexByName.get(first.projectName) ?? Number.POSITIVE_INFINITY
-    const secondIndex = orderIndexByName.get(second.projectName) ?? Number.POSITIVE_INFINITY
-    if (firstIndex === secondIndex) return 0
-    return firstIndex - secondIndex
-  })
-}
-
-function collectDuplicateProjectLeafNames(groups: UiProjectGroup[], rootsState: WorkspaceRootsState | null): Set<string> {
-  const rootByLeafName = new Map<string, Set<string>>()
-  const canonicalWorkspaceRootCountsByLeafName = new Map<string, number>()
-  const addPath = (value: string): void => {
-    const normalizedPath = normalizePathForUi(value).trim()
-    if (!normalizedPath) return
-    const leafName = toProjectName(normalizedPath)
-    const existing = rootByLeafName.get(leafName) ?? new Set<string>()
-    existing.add(normalizedPath)
-    rootByLeafName.set(leafName, existing)
-  }
-
-  for (const rootPath of rootsState?.order ?? []) {
-    const normalizedRootPath = normalizePathForUi(rootPath).trim()
-    if (!normalizedRootPath) continue
-    const leafName = toProjectName(normalizedRootPath)
-    if (!isManagedCodexWorktreePath(normalizedRootPath)) {
-      canonicalWorkspaceRootCountsByLeafName.set(leafName, (canonicalWorkspaceRootCountsByLeafName.get(leafName) ?? 0) + 1)
-    }
-    addPath(rootPath)
-  }
-  for (const group of groups) {
-    for (const thread of group.threads) {
-      const normalizedCwd = normalizePathForUi(thread.cwd).trim()
-      const leafName = toProjectName(normalizedCwd)
-      const isRegisteredRoot = rootsState?.order.some((rootPath) => normalizePathForUi(rootPath).trim() === normalizedCwd) === true
-      if (isManagedCodexWorktreePath(normalizedCwd) && !isRegisteredRoot && canonicalWorkspaceRootCountsByLeafName.get(leafName) === 1) continue
-      addPath(thread.cwd)
-    }
-  }
-
-  const duplicateLeafNames = new Set<string>()
-  for (const [leafName, paths] of rootByLeafName.entries()) {
-    if (paths.size > 1) duplicateLeafNames.add(leafName)
-  }
-  return duplicateLeafNames
-}
-
-function isManagedCodexWorktreePath(value: string): boolean {
-  return value.includes('/.codex/worktrees/')
-}
-
-function disambiguateProjectGroupsByCwd(
-  groups: UiProjectGroup[],
-  rootsState: WorkspaceRootsState | null,
-): UiProjectGroup[] {
-  const duplicateLeafNames = collectDuplicateProjectLeafNames(groups, rootsState)
-  if (duplicateLeafNames.size === 0) return groups
-
-  const uniqueCanonicalWorkspaceRootLeafNames = new Set<string>()
-  const duplicateCanonicalWorkspaceRootLeafNames = new Set<string>()
-  const canonicalWorkspaceRootByLeafName = new Map<string, string>()
-  const registeredWorkspaceRoots = new Set<string>()
-  for (const rootPath of rootsState?.order ?? []) {
-    const normalizedRootPath = normalizePathForUi(rootPath).trim()
-    if (!normalizedRootPath) continue
-    registeredWorkspaceRoots.add(normalizedRootPath)
-    if (isManagedCodexWorktreePath(normalizedRootPath)) continue
-    const leafName = toProjectName(normalizedRootPath)
-    if (uniqueCanonicalWorkspaceRootLeafNames.has(leafName)) {
-      uniqueCanonicalWorkspaceRootLeafNames.delete(leafName)
-      duplicateCanonicalWorkspaceRootLeafNames.add(leafName)
-      canonicalWorkspaceRootByLeafName.delete(leafName)
-    } else if (!duplicateCanonicalWorkspaceRootLeafNames.has(leafName)) {
-      uniqueCanonicalWorkspaceRootLeafNames.add(leafName)
-      canonicalWorkspaceRootByLeafName.set(leafName, normalizedRootPath)
-    }
-  }
-
-  const disambiguatedGroups: UiProjectGroup[] = []
-  const groupsByProjectName = new Map<string, UiProjectGroup>()
-  for (const group of groups) {
-    for (const thread of group.threads) {
-      const normalizedCwd = normalizePathForUi(thread.cwd).trim()
-      const leafName = toProjectName(normalizedCwd)
-      const isRegisteredRoot = registeredWorkspaceRoots.has(normalizedCwd)
-      const isCanonicalWorktreeThread = isManagedCodexWorktreePath(normalizedCwd)
-        && !isRegisteredRoot
-        && uniqueCanonicalWorkspaceRootLeafNames.has(leafName)
-      let projectName = group.projectName
-      if (isCanonicalWorktreeThread && duplicateLeafNames.has(leafName)) {
-        projectName = canonicalWorkspaceRootByLeafName.get(leafName) ?? group.projectName
-      } else if (normalizedCwd && duplicateLeafNames.has(leafName)) {
-        projectName = normalizedCwd
-      }
-      const nextThread = thread.projectName === projectName ? thread : { ...thread, projectName }
-      const existingGroup = groupsByProjectName.get(projectName)
-      if (existingGroup) {
-        existingGroup.threads.push(nextThread)
-      } else {
-        const nextGroup = { projectName, threads: [nextThread] }
-        groupsByProjectName.set(projectName, nextGroup)
-        disambiguatedGroups.push(nextGroup)
-      }
-    }
-  }
-
-  return disambiguatedGroups
-}
-
-function addWorkspaceRootPlaceholderGroups(
-  groups: UiProjectGroup[],
-  rootsState: WorkspaceRootsState | null,
-  duplicateLeafNames: Set<string>,
-): UiProjectGroup[] {
-  if (!rootsState || (rootsState.order.length === 0 && (rootsState.remoteProjects ?? []).length === 0)) return groups
-  const existingProjectNames = new Set(groups.map((group) => group.projectName))
-  const nextGroups = [...groups]
-  const remoteProjectsById = getRemoteProjectById(rootsState)
-
-  for (const rootPath of getWorkspaceProjectOrderPaths(rootsState)) {
-    if (remoteProjectsById.has(rootPath)) {
-      if (existingProjectNames.has(rootPath)) continue
-      nextGroups.push({ projectName: rootPath, threads: [] })
-      existingProjectNames.add(rootPath)
-      continue
-    }
-    const normalizedRootPath = normalizePathForUi(rootPath).trim()
-    if (!normalizedRootPath) continue
-    const leafName = toProjectNameFromWorkspaceRoot(normalizedRootPath)
-    const projectName = duplicateLeafNames.has(leafName) ? normalizedRootPath : leafName
-    if (existingProjectNames.has(projectName)) continue
-    nextGroups.push({ projectName, threads: [] })
-    existingProjectNames.add(projectName)
-  }
-
-  return nextGroups
-}
-
-function toOptimisticThreadTitle(message: string): string {
-  const firstLine = message
-    .split('\n')
-    .map((line) => line.trim())
-    .find((line) => line.length > 0)
-
-  if (!firstLine) return 'Untitled thread'
-  return firstLine.slice(0, 80)
-}
-
-function toForkedThreadTitle(title: string): string {
-  const normalizedTitle = title.trim() || 'Untitled thread'
-  return /^fork:\s+/iu.test(normalizedTitle) ? normalizedTitle : `Fork: ${normalizedTitle}`
-}
-
-function isProjectlessGroup(group: UiProjectGroup): boolean {
-  return group.threads.some((thread) => thread.cwd.trim().length === 0 || isProjectlessChatPath(thread.cwd))
-}
-
-export function filterGroupsByWorkspaceRoots(
-  groups: UiProjectGroup[],
-  rootsState: WorkspaceRootsState | null,
-): UiProjectGroup[] {
-  if (rootsState?.localProjects !== undefined) return groupThreadsByDesktopProjects(groups, rootsState)
-  const duplicateLeafNames = collectDuplicateProjectLeafNames(groups, rootsState)
-  const disambiguatedGroups = disambiguateProjectGroupsByCwd(groups, rootsState)
-  const groupsWithWorkspaceRoots = addWorkspaceRootPlaceholderGroups(disambiguatedGroups, rootsState, duplicateLeafNames)
-  if (!rootsState || (rootsState.order.length === 0 && (rootsState.remoteProjects ?? []).length === 0)) return groupsWithWorkspaceRoots
-  const allowedProjectNames = new Set<string>()
-  for (const projectName of getWorkspaceProjectOrderNames(rootsState, duplicateLeafNames)) {
-    allowedProjectNames.add(projectName)
-  }
-  const filteredGroups = groupsWithWorkspaceRoots.filter((group) => allowedProjectNames.has(group.projectName) || isProjectlessGroup(group))
-  return orderGroupsByWorkspaceProjectOrder(filteredGroups, rootsState, duplicateLeafNames)
-}
-
-export function groupThreadsByDesktopProjects(groups: UiProjectGroup[], state: WorkspaceRootsState): UiProjectGroup[] {
-  const projects = state.localProjects ?? []
-  const rows = new Map<string, UiProjectGroup>(projects.map((project) => [project.id, { projectName: project.id, threads: [] }]))
-  for (const project of state.remoteProjects ?? []) rows.set(project.id, { projectName: project.id, threads: [] })
-  const projectlessIds = new Set(state.projectlessThreadIds ?? [])
-  const seenThreads = new Set<string>()
-  const comparablePath = (path: string): string => {
-    return normalizePathForComparison(path).replace(/\/$/u, '')
-  }
-  const roots = projects.flatMap((project) => project.rootPaths.map((path) => ({ id: project.id, path: comparablePath(path) })))
-    .filter((root) => !!root.path).sort((a, b) => b.path.length - a.path.length)
-  for (const thread of flattenThreads(groups)) {
-    if (seenThreads.has(thread.id)) continue
-    seenThreads.add(thread.id)
-    const cwd = comparablePath(thread.cwd)
-    const assignment = state.threadProjectAssignments?.[thread.id]
-    const root = roots.find((item) => cwd === item.path || cwd.startsWith(`${item.path}/`))
-    const nativeProject = projects.find(project => project.id === thread.projectId || project.serverProjectId === thread.projectId)
-      ?? state.remoteProjects?.find(project => project.id === thread.projectId)
-    // Legacy desktop chats can have a null native field while their JSON membership is still valid.
-    const projectId = thread.projectId
-      ? nativeProject?.id
-      : projectlessIds.has(thread.id) ? undefined : (assignment && rows.has(assignment) ? assignment : root?.id)
-    const projectName = projectId ?? 'Projectless'
-    const row = rows.get(projectName) ?? { projectName, threads: [] }
-    row.threads.push({ ...thread, projectName, projectMembership: projectId ? 'project' : 'projectless' })
-    rows.set(projectName, row)
-  }
-  for (const [id, row] of rows) {
-    const order = new Map((state.projectThreadOrders?.[id] ?? []).map((threadId, index) => [threadId, index]))
-    if (order.size) row.threads.sort((a, b) => (order.get(a.id) ?? Infinity) - (order.get(b.id) ?? Infinity))
-  }
-  const projectOrder = getWorkspaceProjectOrderPaths(state)
-  const orderedIds = [...projectOrder, ...[...rows.keys()].filter((id) => !projectOrder.includes(id))]
-  return orderedIds.map((id) => rows.get(id)!).filter(Boolean)
 }
 
 export function useDesktopState() {
@@ -1538,12 +1069,16 @@ export function useDesktopState() {
   const isLoadingMessages = ref(false)
   const isThreadListFullyLoaded = ref(false)
   const isSendingMessage = ref(false)
+  const steeringQueueMessageId = ref('')
+  let queueSavePromise: Promise<void> = Promise.resolve()
+  let queueWriteRevision = 0
   const isInterruptingTurn = ref(false)
   const isUpdatingSpeedMode = ref(false)
   const isRollingBack = ref(false)
 
   const error = ref('')
   const isPolling = ref(false)
+  let isSyncingThreadStatus = false
   const hasLoadedThreads = ref(false)
 
   function extractLocalImagePathFromUrl(value: string): string {
@@ -1579,6 +1114,7 @@ export function useDesktopState() {
   let stopControlStateWatch: (() => void) | null = null
   let projectSyncTimer: number | null = null
   let projectSyncPromise: Promise<void> | null = null
+  let threadStatusSyncTimer: number | null = null
   let eventSyncTimer: number | null = null
   let rateLimitRefreshTimer: number | null = null
   const delayedTurnSyncTimerByThreadId = new Map<string, number>()
@@ -1593,6 +1129,9 @@ export function useDesktopState() {
   let pendingThreadsRefresh = false
   let pendingThreadsRefreshForce = false
   const pendingThreadMessageRefresh = new Set<string>()
+  const pendingThreadMessageForceRefresh = new Set<string>()
+  const streamProtectionUntilByThreadId = new Map<string, number>()
+  const activeReasoningItemIdByThreadId = new Map<string, string>()
   const lastMessageLoadAtByThreadId = new Map<string, number>()
   const lastMessageLoadFailureAtByThreadId = new Map<string, number>()
   let threadListNextCursor: string | null = null
@@ -2206,18 +1745,6 @@ export function useDesktopState() {
     delayedTurnSyncTimerByThreadId.set(threadId, timerId)
   }
 
-  function applyCachedTitlesToGroups(groups: UiProjectGroup[]): UiProjectGroup[] {
-    const titles = threadTitleById.value
-    if (Object.keys(titles).length === 0) return groups
-    return groups.map((group) => ({
-      projectName: group.projectName,
-      threads: group.threads.map((thread) => {
-        const cached = titles[thread.id]
-        return cached ? { ...thread, title: cached } : thread
-      }),
-    }))
-  }
-
   function getThreadPendingRequests(threadId: string): UiServerRequest[] {
     if (!threadId) return []
     return Array.isArray(pendingServerRequestsByThreadId.value[threadId])
@@ -2243,30 +1770,85 @@ export function useDesktopState() {
   }
 
   function applyThreadFlags(): void {
-    const withTitles = applyCachedTitlesToGroups(sourceGroups.value)
-    const flaggedGroups: UiProjectGroup[] = withTitles.map((group) => ({
-      projectName: group.projectName,
-      threads: group.threads.map((thread) => {
-        const inProgress = inProgressById.value[thread.id] === true
-        const pendingRequestState = readPendingRequestState(getThreadPendingRequests(thread.id))
-        const isSelected = selectedThreadId.value === thread.id
-        const unreadByEvent = eventUnreadByThreadId.value[thread.id] === true
-        const unreadByTime = isThreadUnreadByLastRead(
-          thread.updatedAtIso,
-          readStateByThreadId.value[thread.id],
-          unreadCutoffIso.value,
-        )
-        const unread = !isSelected && !inProgress && (unreadByEvent || unreadByTime)
+    const titles = threadTitleById.value
+    const hasTitles = Object.keys(titles).length > 0
+    const previousGroupsByName = new Map(projectGroups.value.map((group) => [group.projectName, group]))
+    const selectedId = selectedThreadId.value
+    const cutoff = unreadCutoffIso.value
+    const readStates = readStateByThreadId.value
+    const inProgress = inProgressById.value
+    const eventUnread = eventUnreadByThreadId.value
+    let anyGroupChanged = projectGroups.value.length !== sourceGroups.value.length
 
-        return {
+    const nextGroups: UiProjectGroup[] = sourceGroups.value.map((group) => {
+      const prevGroup = previousGroupsByName.get(group.projectName)
+      const prevThreadsById = new Map(prevGroup?.threads.map((thread) => [thread.id, thread]) ?? [])
+      let threadsChanged = !prevGroup || prevGroup.threads.length !== group.threads.length
+      const nextThreads: UiThread[] = group.threads.map((thread, index) => {
+        const nextTitle = (hasTitles && titles[thread.id]) || thread.title
+        const nextInProgress = inProgress[thread.id] === true
+        const nextPendingRequestState = readPendingRequestState(getThreadPendingRequests(thread.id))
+        const isSelected = selectedId === thread.id
+        const unreadByEvent = eventUnread[thread.id] === true
+        const unreadByTime = isThreadUnreadByLastRead(thread.updatedAtIso, readStates[thread.id], cutoff)
+        const nextUnread = !isSelected && !nextInProgress && (unreadByEvent || unreadByTime)
+        const prevThread = prevThreadsById.get(thread.id)
+        const candidate: UiThread = {
           ...thread,
-          inProgress,
-          unread,
-          pendingRequestState,
+          title: nextTitle,
+          inProgress: nextInProgress,
+          unread: nextUnread,
+          pendingRequestState: nextPendingRequestState,
         }
-      }),
-    }))
-    projectGroups.value = mergeThreadGroups(projectGroups.value, flaggedGroups)
+        if (prevThread && areThreadFieldsEqual(prevThread, candidate)) {
+          if (prevGroup?.threads[index] !== prevThread) threadsChanged = true
+          return prevThread
+        }
+        threadsChanged = true
+        return candidate
+      })
+
+      if (!threadsChanged && prevGroup) {
+        return prevGroup
+      }
+      anyGroupChanged = true
+      return { projectName: group.projectName, threads: nextThreads }
+    })
+
+    if (!anyGroupChanged && areGroupArraysEqual(projectGroups.value, nextGroups)) return
+    projectGroups.value = nextGroups
+  }
+
+  function touchThreadActivity(threadId: string, atIso = new Date().toISOString()): void {
+    const timestamp = Date.parse(atIso)
+    if (!Number.isFinite(timestamp)) return
+    const currentGroups = sourceGroups.value
+    let changedGroupIndex = -1
+    let updatedThreads: UiThread[] | null = null
+
+    for (let gi = 0; gi < currentGroups.length; gi += 1) {
+      const group = currentGroups[gi]!
+      const threads = group.threads
+      for (let ti = 0; ti < threads.length; ti += 1) {
+        const thread = threads[ti]!
+        if (thread.id === threadId && timestamp > (Date.parse(thread.updatedAtIso) || 0)) {
+          changedGroupIndex = gi
+          updatedThreads = threads.map((item) => (item.id === threadId ? { ...item, updatedAtIso: atIso } : item))
+          updatedThreads.sort(compareThreadRecency)
+          break
+        }
+      }
+      if (changedGroupIndex >= 0) break
+    }
+
+    if (changedGroupIndex < 0 || !updatedThreads) return
+    const nextGroups = [...currentGroups]
+    nextGroups[changedGroupIndex] = {
+      ...currentGroups[changedGroupIndex]!,
+      threads: updatedThreads,
+    }
+    sourceGroups.value = nextGroups
+    applyThreadFlags()
   }
 
   function insertOptimisticThread(threadId: string, cwd: string, firstMessageText: string): void {
@@ -2627,10 +2209,11 @@ export function useDesktopState() {
     imageUrls: string[] = [],
     skills: Array<{ name: string; path: string }> = [],
     fileAttachments: FileAttachment[] = [],
-  ): void {
+    messageId = `optimistic-user:${threadId}:${Date.now()}:${Math.random().toString(36).slice(2, 7)}`,
+  ): string {
     const existing = persistedMessagesByThreadId.value[threadId] ?? []
     const nextMessage: UiMessage = {
-      id: `optimistic-user:${threadId}:${Date.now()}`,
+      id: messageId,
       role: 'user',
       text,
       images: imageUrls.length > 0 ? [...imageUrls] : undefined,
@@ -2639,6 +2222,36 @@ export function useDesktopState() {
       messageType: 'userMessage.optimistic',
     }
     setPersistedMessagesForThread(threadId, [...existing, nextMessage])
+    return messageId
+  }
+
+  function removePersistedMessageById(threadId: string, messageId: string): void {
+    if (!threadId || !messageId) return
+    const existing = persistedMessagesByThreadId.value[threadId] ?? []
+    const next = existing.filter((message) => message.id !== messageId)
+    if (next.length !== existing.length) {
+      setPersistedMessagesForThread(threadId, next)
+    }
+  }
+
+  function markStreamProtection(threadId: string, durationMs = STREAM_PROTECTION_TTL_MS): void {
+    if (!threadId) return
+    streamProtectionUntilByThreadId.set(threadId, Date.now() + durationMs)
+  }
+
+  function clearStreamProtection(threadId: string): void {
+    if (!threadId) return
+    streamProtectionUntilByThreadId.delete(threadId)
+  }
+
+  function hasActiveStreamProtection(threadId: string): boolean {
+    const until = streamProtectionUntilByThreadId.get(threadId)
+    if (!until) return false
+    if (Date.now() > until) {
+      streamProtectionUntilByThreadId.delete(threadId)
+      return false
+    }
+    return true
   }
 
   function setLiveAgentMessagesForThread(threadId: string, nextMessages: UiMessage[]): void {
@@ -2694,17 +2307,16 @@ export function useDesktopState() {
 
   function setLiveReasoningText(threadId: string, text: string): void {
     if (!threadId) return
-    const normalized = text.trim()
     const previous = liveReasoningTextByThreadId.value[threadId] ?? ''
-    if (normalized.length === 0) {
+    if (text.trim().length === 0) {
       if (!previous) return
       liveReasoningTextByThreadId.value = omitKey(liveReasoningTextByThreadId.value, threadId)
       return
     }
-    if (previous === normalized) return
+    if (previous === text) return
     liveReasoningTextByThreadId.value = {
       ...liveReasoningTextByThreadId.value,
-      [threadId]: normalized,
+      [threadId]: text,
     }
   }
 
@@ -2734,6 +2346,8 @@ export function useDesktopState() {
 
   function clearCompletedTurnLiveState(threadId: string): void {
     if (!threadId) return
+    clearStreamProtection(threadId)
+    activeReasoningItemIdByThreadId.delete(threadId)
     clearLivePlansForThread(threadId)
     clearLiveReasoningForThread(threadId)
     setTurnActivityForThread(threadId, null)
@@ -3173,23 +2787,6 @@ export function useDesktopState() {
     )
   }
 
-  function readToolRequestUserInputQuestionIds(request: UiServerRequest): string[] {
-    if (request.method !== 'item/tool/requestUserInput') return []
-    const params = asRecord(request.params)
-    const questions = Array.isArray(params?.questions) ? params.questions : []
-    const questionIds: string[] = []
-
-    for (const row of questions) {
-      const question = asRecord(row)
-      const id = readString(question?.id).trim()
-      if (id) {
-        questionIds.push(id)
-      }
-    }
-
-    return questionIds
-  }
-
   function upsertPendingServerRequest(request: UiServerRequest): void {
     const threadId = request.threadId || GLOBAL_SERVER_REQUEST_SCOPE
     const current = pendingServerRequestsByThreadId.value[threadId] ?? []
@@ -3567,17 +3164,49 @@ export function useDesktopState() {
     return ''
   }
 
-  function readAgentMessageStartedId(notification: RpcNotification): string {
+  function readAgentMessageStarted(notification: RpcNotification): { messageId: string; initialText: string } | null {
     const params = asRecord(notification.params)
-    if (!params) return ''
+    if (!params) return null
 
     if (notification.method === 'item/started') {
       const item = asRecord(params.item)
-      if (!item || item.type !== 'agentMessage') return ''
-      return readString(item.id)
+      if (!item || item.type !== 'agentMessage') return null
+      const messageId = readString(item.id)
+      if (!messageId) return null
+      return {
+        messageId,
+        initialText: readString(item.text),
+      }
     }
 
-    return ''
+    return null
+  }
+
+  function readUserMessageCompleted(notification: RpcNotification): UiMessage | null {
+    if (notification.method !== 'item/completed') return null
+    const params = asRecord(notification.params)
+    const item = asRecord(params?.item)
+    if (!item || (item.type !== 'userMessage' && item.type !== 'UserMessage')) return null
+    const id = readString(item.id)
+    if (!id) return null
+    const content = Array.isArray(item.content) ? item.content : []
+    const textParts: string[] = []
+    for (const part of content) {
+      const row = asRecord(part)
+      if (!row) continue
+      const partType = readString(row.type).toLowerCase()
+      if ((partType === 'text' || partType === 'input_text') && typeof row.text === 'string') {
+        textParts.push(row.text)
+      }
+    }
+    const text = textParts.join('\n').trim()
+    if (!text) return null
+    return {
+      id,
+      role: 'user',
+      text,
+      messageType: 'userMessage',
+    }
   }
 
   function readAgentMessageDelta(notification: RpcNotification): { messageId: string; delta: string } | null {
@@ -3682,12 +3311,13 @@ export function useDesktopState() {
     const turnIndex = threadId && turnId
       ? turnIndexByTurnIdByThreadId.value[threadId]?.[turnId]
       : undefined
+    const aggregatedOutput = typeof item.aggregatedOutput === 'string' ? item.aggregatedOutput : ''
     return {
       id,
       role: 'system',
       text: command,
       messageType: 'commandExecution',
-      commandExecution: { command, cwd, status: 'inProgress', aggregatedOutput: '', exitCode: null },
+      commandExecution: { command, cwd, status: 'inProgress', aggregatedOutput, exitCode: null },
       turnId: turnId || undefined,
       turnIndex: typeof turnIndex === 'number' ? turnIndex : undefined,
     }
@@ -3837,7 +3467,7 @@ export function useDesktopState() {
     if (notification.method === 'thread/name/updated') {
       const params = asRecord(notification.params)
       const threadId = readString(params?.threadId)
-      const threadName = readString(params?.threadName)
+      const threadName = readString(params?.threadName ?? params?.name)
       if (threadId && threadName) {
         threadTitleById.value = { ...threadTitleById.value, [threadId]: threadName }
         applyThreadFlags()
@@ -3856,17 +3486,47 @@ export function useDesktopState() {
       return
     }
 
+    if (notification.method === 'turn/completed') {
+      const params = asRecord(notification.params)
+      const threadId = extractThreadIdFromNotification(notification)
+      const activeId = activeTurnIdByThreadId.value[threadId]
+      const completedId = readString(asRecord(params?.turn)?.id)
+      const isDesktopSource = params?.executionSource === 'desktop'
+      if (!isDesktopSource && activeId && completedId && completedId !== activeId) return
+    }
     const turnActivity = readTurnActivity(notification)
     if (turnActivity) {
       setTurnActivityForThread(turnActivity.threadId, turnActivity.activity)
     }
 
     const notificationThreadId = extractThreadIdFromNotification(notification)
+    if (notification.method === 'thread/status/changed' && notificationThreadId) {
+      const params = asRecord(notification.params)
+      const statusType = readString(asRecord(params?.status)?.type)
+      const isDesktopSource = params?.executionSource === 'desktop'
+      if (statusType === 'active' || statusType === 'inProgress' || statusType === 'running') {
+        markStreamProtection(notificationThreadId)
+        setThreadInProgress(notificationThreadId, true)
+      } else if (statusType === 'idle' || statusType === 'systemError') {
+        if (isDesktopSource || !activeTurnIdByThreadId.value[notificationThreadId]) {
+          clearStreamProtection(notificationThreadId)
+          setThreadInProgress(notificationThreadId, false)
+        }
+      }
+    }
     if (notification.method === 'web/thread/desktopUpdated' && notificationThreadId) {
       const params = asRecord(notification.params)
       const status = readString(asRecord(params?.status)?.type)
-      if (status === 'active' || status === 'idle' || status === 'systemError') {
-        setThreadInProgress(notificationThreadId, status === 'active')
+      if (status === 'active') {
+        markStreamProtection(notificationThreadId)
+        setThreadInProgress(notificationThreadId, true)
+        clearTransientTurnErrorForThread(notificationThreadId)
+      } else if (status === 'idle' || status === 'systemError') {
+        clearStreamProtection(notificationThreadId)
+        setThreadInProgress(notificationThreadId, false)
+      }
+      if (notificationThreadId === selectedThreadId.value && params?.desktopSyncOnly !== true) {
+        void Promise.resolve(refreshControl(notificationThreadId)).catch(() => undefined)
       }
       return
     }
@@ -3877,6 +3537,7 @@ export function useDesktopState() {
 
     const startedTurn = readTurnStartedInfo(notification)
     if (startedTurn) {
+      markStreamProtection(startedTurn.threadId)
       pendingTurnStartsById.set(startedTurn.turnId, startedTurn)
       setTurnIndexForThread(startedTurn.threadId, startedTurn.turnId, inferNextTurnIndex(startedTurn.threadId))
       activeTurnIdByThreadId.value = {
@@ -3889,7 +3550,11 @@ export function useDesktopState() {
       setTurnSummaryForThread(startedTurn.threadId, null)
       setTurnErrorForThread(startedTurn.threadId, null)
       setThreadInProgress(startedTurn.threadId, true)
+      touchThreadActivity(startedTurn.threadId, notification.atIso)
       scheduleQueueStateRefresh(startedTurn.threadId)
+      if (startedTurn.threadId === selectedThreadId.value && asRecord(notification.params)?.desktopSyncOnly !== true) {
+        void Promise.resolve(refreshControl(startedTurn.threadId)).catch(() => undefined)
+      }
       if (eventUnreadByThreadId.value[startedTurn.threadId]) {
         eventUnreadByThreadId.value = omitKey(eventUnreadByThreadId.value, startedTurn.threadId)
       }
@@ -3934,6 +3599,9 @@ export function useDesktopState() {
       if (!shouldRetryWithFallback) {
         clearPendingTurnRequest(completedTurn.threadId)
         scheduleQueueStateRefresh(completedTurn.threadId)
+      }
+      if (completedTurn.threadId === selectedThreadId.value && asRecord(notification.params)?.desktopSyncOnly !== true) {
+        void Promise.resolve(refreshControl(completedTurn.threadId)).catch(() => undefined)
       }
     }
 
@@ -3986,15 +3654,55 @@ export function useDesktopState() {
       })
     }
 
-    if (!notificationThreadId || notificationThreadId !== selectedThreadId.value) return
+    if (!notificationThreadId) return
 
-    const startedAgentMessageId = readAgentMessageStartedId(notification)
-    if (startedAgentMessageId) {
-      activeReasoningItemId = ''
+    const completedUserMessage = readUserMessageCompleted(notification)
+    if (completedUserMessage) {
+      const existingPersisted = persistedMessagesByThreadId.value[notificationThreadId] ?? []
+      const normalizedCompleted = normalizeMessageText(completedUserMessage.text)
+      const alreadyHasId = existingPersisted.some((message) => message.id === completedUserMessage.id)
+      if (!alreadyHasId) {
+        const optimisticIdx = existingPersisted.findIndex(
+          (message) =>
+            message.messageType === 'userMessage.optimistic' &&
+            normalizeMessageText(message.text) === normalizedCompleted,
+        )
+        if (optimisticIdx >= 0) {
+          const next = [...existingPersisted]
+          next[optimisticIdx] = {
+            ...next[optimisticIdx],
+            id: completedUserMessage.id,
+            messageType: 'userMessage',
+          }
+          setPersistedMessagesForThread(notificationThreadId, next)
+        } else {
+          setPersistedMessagesForThread(notificationThreadId, [...existingPersisted, completedUserMessage])
+        }
+      }
+    }
+
+    const startedAgentMessage = readAgentMessageStarted(notification)
+    if (startedAgentMessage) {
+      markStreamProtection(notificationThreadId)
+      setThreadInProgress(notificationThreadId, true)
+      activeReasoningItemIdByThreadId.delete(notificationThreadId)
+      if (notificationThreadId === selectedThreadId.value) {
+        activeReasoningItemId = ''
+      }
+      if (startedAgentMessage.initialText) {
+        upsertLiveAgentMessage(notificationThreadId, {
+          id: startedAgentMessage.messageId,
+          role: 'assistant',
+          text: startedAgentMessage.initialText,
+          messageType: 'agentMessage.live',
+        })
+      }
     }
 
     const liveAgentMessageDelta = readAgentMessageDelta(notification)
     if (liveAgentMessageDelta) {
+      markStreamProtection(notificationThreadId)
+      setThreadInProgress(notificationThreadId, true)
       const existing = (liveAgentMessagesByThreadId.value[notificationThreadId] ?? [])
         .find((message) => message.id === liveAgentMessageDelta.messageId)
       const nextText = `${existing?.text ?? ''}${liveAgentMessageDelta.delta}`
@@ -4008,6 +3716,7 @@ export function useDesktopState() {
 
     const completedAgentMessage = readAgentMessageCompleted(notification)
     if (completedAgentMessage) {
+      markStreamProtection(notificationThreadId)
       upsertLiveAgentMessage(notificationThreadId, completedAgentMessage)
     }
 
@@ -4019,11 +3728,16 @@ export function useDesktopState() {
 
     const startedReasoningItemId = readReasoningStartedItemId(notification)
     if (startedReasoningItemId) {
-      activeReasoningItemId = startedReasoningItemId
+      markStreamProtection(notificationThreadId)
+      activeReasoningItemIdByThreadId.set(notificationThreadId, startedReasoningItemId)
+      if (notificationThreadId === selectedThreadId.value) {
+        activeReasoningItemId = startedReasoningItemId
+      }
     }
 
     const liveReasoningDelta = readReasoningDelta(notification)
     if (liveReasoningDelta) {
+      markStreamProtection(notificationThreadId)
       appendLiveReasoningText(notificationThreadId, liveReasoningDelta.delta)
     }
 
@@ -4037,19 +3751,25 @@ export function useDesktopState() {
 
     const completedReasoningMessageId = readReasoningCompletedId(notification)
     if (completedReasoningMessageId) {
-      if (completedReasoningMessageId === liveReasoningMessageId(activeReasoningItemId)) {
+      const activeForThread = activeReasoningItemIdByThreadId.get(notificationThreadId) ?? ''
+      if (activeForThread && completedReasoningMessageId === liveReasoningMessageId(activeForThread)) {
+        activeReasoningItemIdByThreadId.delete(notificationThreadId)
+      }
+      if (notificationThreadId === selectedThreadId.value && completedReasoningMessageId === liveReasoningMessageId(activeReasoningItemId)) {
         activeReasoningItemId = ''
       }
     }
 
     const commandStarted = readCommandExecutionStarted(notification)
     if (commandStarted) {
+      markStreamProtection(notificationThreadId)
       upsertLiveCommand(notificationThreadId, commandStarted)
       setTurnActivityForThread(notificationThreadId, { label: 'Running command', details: [commandStarted.commandExecution?.command ?? ''] })
     }
 
     const commandDelta = readCommandOutputDelta(notification)
     if (commandDelta) {
+      markStreamProtection(notificationThreadId)
       const current = (liveCommandsByThreadId.value[notificationThreadId] ?? []).find((m) => m.id === commandDelta.itemId)
       if (current?.commandExecution) {
         upsertLiveCommand(notificationThreadId, {
@@ -4070,7 +3790,10 @@ export function useDesktopState() {
     }
 
     if (isAgentContentEvent(notification)) {
-      activeReasoningItemId = ''
+      activeReasoningItemIdByThreadId.delete(notificationThreadId)
+      if (notificationThreadId === selectedThreadId.value) {
+        activeReasoningItemId = ''
+      }
       clearLiveReasoningForThread(notificationThreadId)
     }
 
@@ -4079,14 +3802,19 @@ export function useDesktopState() {
     }
 
     if (notification.method === 'turn/completed') {
-      activeReasoningItemId = ''
-      shouldAutoScrollOnNextAgentEvent = false
+      activeReasoningItemIdByThreadId.delete(notificationThreadId)
+      clearStreamProtection(notificationThreadId)
+      if (notificationThreadId === selectedThreadId.value) {
+        activeReasoningItemId = ''
+        shouldAutoScrollOnNextAgentEvent = false
+      }
       clearLiveReasoningForThread(notificationThreadId)
       if (liveCommandsByThreadId.value[notificationThreadId]) {
         liveCommandsByThreadId.value = omitKey(liveCommandsByThreadId.value, notificationThreadId)
       }
       const completedThreadId = extractThreadIdFromNotification(notification)
       if (completedThreadId) {
+        clearStreamProtection(completedThreadId)
         clearDelayedTurnSync(completedThreadId)
         setThreadInProgress(completedThreadId, false)
         setTurnActivityForThread(completedThreadId, null)
@@ -4104,19 +3832,37 @@ export function useDesktopState() {
     if (notification.method === 'thread/tokenUsage/updated') return
 
     const method = notification.method
-    const shouldRefreshMessages =
-      method === 'turn/started' ||
+    const params = asRecord(notification.params)
+    const threadId = extractThreadIdFromNotification(notification)
+    const isDesktopItemCompleted =
+      method === 'item/completed' && params?.executionSource === 'desktop'
+    const isActiveDesktopStatusUpdate =
+      method === 'web/thread/desktopUpdated' &&
+      asRecord(params?.status)?.type === 'active' &&
+      Boolean(threadId && loadedMessagesByThreadId.value[threadId] === true)
+    const shouldForceMessages =
       method === 'turn/completed' ||
+      method === 'thread/updated' ||
+      (method === 'web/thread/desktopUpdated' && !isActiveDesktopStatusUpdate) ||
+      method === 'thread/status/changed' ||
+      isDesktopItemCompleted
+    const shouldRefreshMessages =
+      shouldForceMessages ||
+      method === 'turn/started' ||
       method === 'error'
     const shouldRefreshThreads =
       method.startsWith('thread/') ||
-      method === 'turn/completed'
+      method === 'turn/started' ||
+      method === 'turn/completed' ||
+      method === 'web/thread/desktopUpdated'
 
     if (!shouldRefreshMessages && !shouldRefreshThreads) return
 
-    const threadId = extractThreadIdFromNotification(notification)
     if (threadId && shouldRefreshMessages) {
       pendingThreadMessageRefresh.add(threadId)
+      if (shouldForceMessages) {
+        pendingThreadMessageForceRefresh.add(threadId)
+      }
     }
 
     if (shouldRefreshThreads) {
@@ -4313,7 +4059,10 @@ export function useDesktopState() {
   }
 
   function persistQueueState(): void {
-    void setThreadQueueState(normalizeQueueStateForPersistence(queuedMessagesByThreadId.value)).catch((failure) => {
+    queueWriteRevision++
+    const snapshot = normalizeQueueStateForPersistence(queuedMessagesByThreadId.value)
+    queueSavePromise = queueSavePromise.catch(() => {}).then(() => setThreadQueueState(snapshot))
+    void queueSavePromise.catch((failure) => {
       error.value = failure instanceof Error ? failure.message : '队列保存失败，请核对控制权。'
     })
   }
@@ -4322,7 +4071,10 @@ export function useDesktopState() {
     if (hasLoadedPersistedQueueState) return
     hasLoadedPersistedQueueState = true
     try {
-      queuedMessagesByThreadId.value = await getThreadQueueState()
+      const revision = queueWriteRevision
+      await queueSavePromise
+      const latest = await getThreadQueueState()
+      if (revision === queueWriteRevision) queuedMessagesByThreadId.value = latest
     } catch {
       // Backend queue state is optional during startup.
     }
@@ -4413,7 +4165,7 @@ export function useDesktopState() {
     }
   }
 
-  async function loadThreads(options: { force?: boolean } = {}) {
+  async function loadThreads(options: { force?: boolean; queueReady?: Promise<void> } = {}) {
     if (loadThreadsPromise) {
       await loadThreadsPromise
       return
@@ -4456,6 +4208,8 @@ export function useDesktopState() {
         scheduleRemainingThreadPages(rootsState)
       }
 
+      // Render the sidebar as soon as it is ready, but prune only after reading the queue.
+      if (options.queueReady) await options.queueReady
       const flatThreads = flattenThreads(projectGroups.value)
       pruneThreadScopedState(flatThreads)
 
@@ -4474,20 +4228,22 @@ export function useDesktopState() {
     await loadThreadsPromise
   }
 
-  async function loadMessages(threadId: string, options: { silent?: boolean } = {}) {
+  async function loadMessages(threadId: string, options: { silent?: boolean; force?: boolean } = {}) {
     if (!threadId) {
       return
     }
     const recentLoadFailure =
       Date.now() - (lastMessageLoadFailureAtByThreadId.get(threadId) ?? 0) < RECENT_THREAD_MESSAGE_LOAD_REUSE_MS
-    if (turnErrorByThreadId.value[threadId]?.transient && (options.silent === true || recentLoadFailure)) {
+    if (options.force !== true && turnErrorByThreadId.value[threadId]?.transient && (options.silent === true || recentLoadFailure)) {
       return
     }
 
     const existingLoad = loadMessagePromiseByThreadId.get(threadId)
     if (existingLoad) {
       await existingLoad
-      return
+      if (options.force !== true) {
+        return
+      }
     }
 
     const alreadyLoaded = loadedMessagesByThreadId.value[threadId] === true
@@ -4503,6 +4259,7 @@ export function useDesktopState() {
       const loadedRecently =
         Date.now() - (lastMessageLoadAtByThreadId.get(threadId) ?? 0) < RECENT_THREAD_MESSAGE_LOAD_REUSE_MS
       const canReuseLoadedMessages =
+        options.force !== true &&
         alreadyLoaded &&
         (
           loadedRecently ||
@@ -4517,6 +4274,8 @@ export function useDesktopState() {
         return
       }
 
+      const streamProtectedBeforeFetch = hasActiveStreamProtection(threadId)
+
       // Viewing history must not reserve the single writer for this web process.
       // Acquire ownership only when sending, not when browsing or refreshing.
       const detail = await getThreadDetail(threadId)
@@ -4528,6 +4287,12 @@ export function useDesktopState() {
         setThreadModelId(threadId, resolveThreadModelForProvider(threadId, detail.model, detail.modelProvider))
       }
       const { messages: nextMessages, inProgress, activeTurnId, turnIndexByTurnId } = detail
+      const hasLiveBufferedOutput = (liveAgentMessagesByThreadId.value[threadId]?.length ?? 0) > 0
+      const keepLiveStream =
+        !inProgress &&
+        (inProgressById.value[threadId] === true || hasLiveBufferedOutput) &&
+        (streamProtectedBeforeFetch || hasActiveStreamProtection(threadId))
+      const effectiveInProgress = inProgress || keepLiveStream
       hasMoreOlderMessagesByThreadId.value = {
         ...hasMoreOlderMessagesByThreadId.value,
         [threadId]: detail.hasMoreOlder === true,
@@ -4537,12 +4302,12 @@ export function useDesktopState() {
       rebindLiveFileChangeTurnIndices(threadId)
       const previousPersisted = persistedMessagesByThreadId.value[threadId] ?? []
       const mergedMessages = mergeMessages(previousPersisted, nextMessages, {
-        preserveMissing: options.silent === true || hasOptimisticUserMessages(previousPersisted),
+        preserveMissing: options.silent === true || keepLiveStream || hasOptimisticUserMessages(previousPersisted),
       })
       setPersistedMessagesForThread(threadId, mergedMessages)
 
       const previousLiveAgent = liveAgentMessagesByThreadId.value[threadId] ?? []
-      if (inProgress) {
+      if (effectiveInProgress) {
         const nextLiveAgent = removeRedundantLiveAgentMessages(previousLiveAgent, nextMessages)
         setLiveAgentMessagesForThread(threadId, nextLiveAgent)
       } else {
@@ -4558,23 +4323,24 @@ export function useDesktopState() {
       lastMessageLoadAtByThreadId.set(threadId, Date.now())
       lastMessageLoadFailureAtByThreadId.delete(threadId)
 
-      if (version) {
+      const historyVersion = detail.updatedAtIso || version
+      if (historyVersion) {
         loadedVersionByThreadId.value = {
           ...loadedVersionByThreadId.value,
-          [threadId]: version,
+          [threadId]: historyVersion,
         }
       }
-      setThreadInProgress(threadId, inProgress)
+      setThreadInProgress(threadId, effectiveInProgress)
       clearTransientTurnErrorForThread(threadId)
       if (activeTurnId) {
         activeTurnIdByThreadId.value = {
           ...activeTurnIdByThreadId.value,
           [threadId]: activeTurnId,
         }
-      } else if (activeTurnIdByThreadId.value[threadId]) {
+      } else if (!keepLiveStream && activeTurnIdByThreadId.value[threadId]) {
         activeTurnIdByThreadId.value = omitKey(activeTurnIdByThreadId.value, threadId)
       }
-      if (!inProgress) {
+      if (!effectiveInProgress) {
         clearCompletedTurnLiveState(threadId)
       }
       markThreadAsRead(threadId)
@@ -4723,12 +4489,21 @@ export function useDesktopState() {
     const includeSelectedThreadMessages = options.includeSelectedThreadMessages !== false
     const awaitAncillaryRefreshes = options.awaitAncillaryRefreshes === true
 
+    const directThreadId = options.includeSelectedThreadMessages === true ? selectedThreadId.value : ''
+    const directMessages = directThreadId ? loadMessages(directThreadId).then(() => null, failure => ({ failure })) : null
     try {
-      await loadPersistedQueueStateIfNeeded()
-      await loadThreads({ force: options.forceThreadRefresh === true })
+      const queueReady = loadPersistedQueueStateIfNeeded()
+      await loadThreads({ force: options.forceThreadRefresh === true, queueReady })
+      await queueReady
       if (includeSelectedThreadMessages) {
         try {
-          await loadMessages(selectedThreadId.value)
+          if (directMessages && selectedThreadId.value === directThreadId) {
+            const failed = await directMessages
+            if (failed) throw failed.failure
+            if (loadedMessagesByThreadId.value[directThreadId]) markThreadAsRead(directThreadId)
+          } else {
+            await loadMessages(selectedThreadId.value)
+          }
         } catch (unknownError) {
           error.value = unknownError instanceof Error ? unknownError.message : 'Unknown application error'
         }
@@ -4933,36 +4708,6 @@ export function useDesktopState() {
     }
   }
 
-  async function maybeReplyToPendingUserInputRequest(
-    threadId: string,
-    text: string,
-    imageUrls: string[] = [],
-    skills: Array<{ name: string; path: string }> = [],
-    fileAttachments: FileAttachment[] = [],
-  ): Promise<boolean> {
-    if (!threadId || !text.trim()) return false
-    if (imageUrls.length > 0 || skills.length > 0 || fileAttachments.length > 0) return false
-
-    const requests = pendingServerRequestsByThreadId.value[threadId] ?? []
-    const userInputRequests = requests.filter((request) => request.method === 'item/tool/requestUserInput')
-    if (userInputRequests.length !== 1) return false
-
-    const [request] = userInputRequests
-    const questionIds = readToolRequestUserInputQuestionIds(request)
-    if (questionIds.length !== 1) return false
-
-    return respondToPendingServerRequest({
-      id: request.id,
-      result: {
-        answers: {
-          [questionIds[0]]: {
-            answers: [text.trim()],
-          },
-        },
-      },
-    })
-  }
-
   async function sendMessageToSelectedThread(
     text: string,
     imageUrls: string[] = [],
@@ -4976,13 +4721,11 @@ export function useDesktopState() {
 
     const threadId = selectedThreadId.value
     const nextText = text.trim()
+    const expectedTurnId = activeTurnIdByThreadId.value[threadId] || conversationStates[threadId]?.turnId || ''
+    const isInProgress = inProgressById.value[threadId] === true || ['running', 'approval'].includes(conversationStates[threadId]?.activity ?? '')
     if (!threadId || (!nextText && imageUrls.length === 0 && fileAttachments.length === 0)) return
 
-    if (await maybeReplyToPendingUserInputRequest(threadId, nextText, imageUrls, skills, fileAttachments)) {
-      return
-    }
-
-    const isInProgress = inProgressById.value[threadId] === true
+    if (conversationStates[threadId]?.queue?.pendingMessageId) throw new CodexApiError('队列投递结果待核对，请先核对原消息，不会越过或重发。', { code: 'delivery_uncertain' })
 
     if (isInProgress && mode === 'queue') {
       const queue = queuedMessagesByThreadId.value[threadId] ?? []
@@ -5012,19 +4755,21 @@ export function useDesktopState() {
     }
 
     if (isInProgress) {
+      if (isSendingMessage.value) throw new Error('补充正在发送，请等待结果，不要重复发送。')
+      isSendingMessage.value = true
       shouldAutoScrollOnNextAgentEvent = true
-      void startTurnForThread(
-        threadId,
-        nextText,
-        imageUrls,
-        skills,
-        fileAttachments,
-        collaborationModeOverride,
-      ).catch((unknownError) => {
-        const errorMessage = unknownError instanceof Error ? unknownError.message : 'Unknown application error'
+      setTurnErrorForThread(threadId, null)
+      try {
+        await steerThreadTurn(threadId, expectedTurnId, nextText, imageUrls, skills, fileAttachments)
+        touchThreadActivity(threadId)
+      } catch (unknownError) {
+        const errorMessage = unknownError instanceof Error ? unknownError.message : '补充发送失败，请核对状态后重试。'
         setTurnErrorForThread(threadId, errorMessage)
         error.value = errorMessage
-      })
+        throw unknownError
+      } finally {
+        isSendingMessage.value = false
+      }
       return
     }
 
@@ -5047,7 +4792,9 @@ export function useDesktopState() {
       },
     )
     setTurnErrorForThread(threadId, null)
+    markStreamProtection(threadId)
     setThreadInProgress(threadId, true)
+    const optimisticMessageId = appendOptimisticUserMessage(threadId, nextText, imageUrls, skills, fileAttachments)
 
     try {
       await startTurnForThread(
@@ -5060,6 +4807,8 @@ export function useDesktopState() {
       )
     } catch (unknownError) {
       shouldAutoScrollOnNextAgentEvent = false
+      removePersistedMessageById(threadId, optimisticMessageId)
+      clearStreamProtection(threadId)
       const rejected = pendingTurnRequestByThreadId.value[threadId]
       if (rejected && (isThreadWriterConflict(unknownError) || unknownError instanceof CodexApiError)) {
         rejectedTurnDraftByThreadId.value = { ...rejectedTurnDraftByThreadId.value, [threadId]: rejected }
@@ -5298,13 +5047,17 @@ export function useDesktopState() {
   }
 
   async function processQueuedMessages(threadId: string): Promise<void> {
+    if (steeringQueueMessageId.value) return
     if (queueProcessingByThreadId.value[threadId] === true) return
     queueProcessingByThreadId.value = {
       ...queueProcessingByThreadId.value,
       [threadId]: true,
     }
     try {
-      queuedMessagesByThreadId.value = await getThreadQueueState()
+      const revision = queueWriteRevision
+      await queueSavePromise
+      const latest = await getThreadQueueState()
+      if (revision === queueWriteRevision) queuedMessagesByThreadId.value = latest
     } catch {
       // Backend queue state is optional during transient bridge failures.
     } finally {
@@ -5327,16 +5080,6 @@ export function useDesktopState() {
     if (interruptBlockedUntilPersistedByThreadId.value[threadId] === true) return
     let turnId = activeTurnIdByThreadId.value[threadId]
     if (!turnId) {
-      const { activeTurnId } = await getThreadDetail(threadId)
-      turnId = activeTurnId
-      if (turnId) {
-        activeTurnIdByThreadId.value = {
-          ...activeTurnIdByThreadId.value,
-          [threadId]: turnId,
-        }
-      }
-    }
-    if (!turnId) {
       throw new Error('Could not determine active turn id for interrupt')
     }
 
@@ -5344,6 +5087,8 @@ export function useDesktopState() {
     error.value = ''
     try {
       await interruptThreadTurn(threadId, turnId)
+      const currentId = activeTurnIdByThreadId.value[threadId] || conversationStates[threadId]?.turnId
+      if (currentId && currentId !== turnId) return
       setThreadInProgress(threadId, false)
       setTurnActivityForThread(threadId, null)
       setTurnErrorForThread(threadId, null)
@@ -5585,12 +5330,23 @@ export function useDesktopState() {
     }
   }
 
-  async function syncThreadStatus(): Promise<void> {
-    if (isPolling.value) return
-    isPolling.value = true
+  async function syncThreadStatus(options: { force?: boolean } = {}): Promise<void> {
+    const force = options.force === true
+    if (isSyncingThreadStatus) {
+      if (force) {
+        pendingThreadsRefresh = true
+        pendingThreadsRefreshForce = true
+        if (selectedThreadId.value) {
+          pendingThreadMessageRefresh.add(selectedThreadId.value)
+          pendingThreadMessageForceRefresh.add(selectedThreadId.value)
+        }
+      }
+      return
+    }
+    isSyncingThreadStatus = true
 
     try {
-      await loadThreads()
+      await loadThreads({ force })
 
       if (!selectedThreadId.value) return
 
@@ -5600,14 +5356,28 @@ export function useDesktopState() {
       const hasVersionChange = currentVersion.length > 0 && currentVersion !== loadedVersion
       const isInProgress = inProgressById.value[threadId] === true
 
-      if (isInProgress || hasVersionChange) {
-        await loadMessages(threadId, { silent: true })
+      if (force || isInProgress || hasVersionChange) {
+        await loadMessages(threadId, { silent: true, force: force || hasVersionChange })
       }
     } catch {
       // ignore poll failures and keep last known state
     } finally {
-      isPolling.value = false
+      isSyncingThreadStatus = false
     }
+  }
+
+  function scheduleThreadStatusSync(): void {
+    if (typeof window === 'undefined' || threadStatusSyncTimer !== null) return
+    threadStatusSyncTimer = window.setTimeout(() => {
+      threadStatusSyncTimer = null
+      const refresh =
+        typeof document !== 'undefined' && document.visibilityState === 'hidden'
+          ? Promise.resolve()
+          : syncThreadStatus()
+      void refresh.finally(() => {
+        if (stopNotificationStream) scheduleThreadStatusSync()
+      })
+    }, THREAD_STATUS_SYNC_INTERVAL_MS)
   }
 
   async function syncFromNotifications(): Promise<void> {
@@ -5626,9 +5396,11 @@ export function useDesktopState() {
     const shouldRefreshThreads = pendingThreadsRefresh
     const shouldForceThreadRefresh = pendingThreadsRefreshForce
     const threadIdsToRefresh = new Set(pendingThreadMessageRefresh)
+    const threadIdsForceToRefresh = new Set(pendingThreadMessageForceRefresh)
     pendingThreadsRefresh = false
     pendingThreadsRefreshForce = false
     pendingThreadMessageRefresh.clear()
+    pendingThreadMessageForceRefresh.clear()
 
     try {
       if (shouldRefreshThreads) {
@@ -5639,6 +5411,7 @@ export function useDesktopState() {
       if (!activeThreadId) return
 
       const isActiveDirty = threadIdsToRefresh.has(activeThreadId)
+      const isForceDirty = threadIdsForceToRefresh.has(activeThreadId)
       const isInProgress = inProgressById.value[activeThreadId] === true
       const currentVersion = currentThreadVersion(activeThreadId)
       const loadedVersion = loadedVersionByThreadId.value[activeThreadId] ?? ''
@@ -5651,7 +5424,7 @@ export function useDesktopState() {
         (shouldRefreshThreads && loadedMessagesByThreadId.value[activeThreadId] !== true)
 
       if (shouldRefreshActiveThread) {
-        await loadMessages(activeThreadId, { silent: true })
+        await loadMessages(activeThreadId, { silent: true, force: isForceDirty || hasVersionChange })
       }
     } catch {
       // Keep UI stable on transient event sync failures.
@@ -5724,6 +5497,7 @@ export function useDesktopState() {
     }, { immediate: true })
     if (hasLoadedThreads.value) void refreshWorkspaceProjects()
     scheduleProjectSync()
+    scheduleThreadStatusSync()
     void loadPendingServerRequestsFromBridge()
     stopNotificationStream = subscribeCodexNotifications((notification) => {
       if (notification.method === 'ready') {
@@ -5768,6 +5542,10 @@ export function useDesktopState() {
       window.clearTimeout(projectSyncTimer)
       projectSyncTimer = null
     }
+    if (threadStatusSyncTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(threadStatusSyncTimer)
+      threadStatusSyncTimer = null
+    }
     if (stopNotificationStream) {
       stopNotificationStream()
       stopNotificationStream = null
@@ -5775,6 +5553,9 @@ export function useDesktopState() {
 
     pendingThreadsRefresh = false
     pendingThreadMessageRefresh.clear()
+    pendingThreadMessageForceRefresh.clear()
+    streamProtectionUntilByThreadId.clear()
+    activeReasoningItemIdByThreadId.clear()
     pendingTurnStartsById.clear()
     if (eventSyncTimer !== null && typeof window !== 'undefined') {
       window.clearTimeout(eventSyncTimer)
@@ -5855,16 +5636,32 @@ export function useDesktopState() {
     persistQueueState()
   }
 
-  function steerQueuedMessage(messageId: string): void {
+  async function steerQueuedMessage(messageId: string): Promise<void> {
     const threadId = selectedThreadId.value
-    if (!threadId) return
-    const queue = queuedMessagesByThreadId.value[threadId]
-    if (!queue) return
-    const msg = queue.find((m) => m.id === messageId)
-    if (!msg) return
-    removeQueuedMessage(messageId)
-    setSelectedCollaborationMode(msg.collaborationMode)
-    void sendMessageToSelectedThread(msg.text, msg.imageUrls, msg.skills, 'steer', msg.fileAttachments)
+    const expectedTurnId = activeTurnIdByThreadId.value[threadId] || conversationStates[threadId]?.turnId || ''
+    if (!threadId || isSendingMessage.value || !(queuedMessagesByThreadId.value[threadId] ?? []).some(message => message.id === messageId)) return
+    queueWriteRevision++
+    isSendingMessage.value = true; steeringQueueMessageId.value = messageId
+    let submitted = false
+    try {
+      await queueSavePromise
+      submitted = true
+      await steerQueuedTurn(threadId, messageId, expectedTurnId)
+      touchThreadActivity(threadId)
+      setTurnErrorForThread(threadId, null)
+    } catch (failure) {
+      const message = failure instanceof Error ? failure.message : '队列项补充失败，原消息已保留。'
+      setTurnErrorForThread(threadId, message); error.value = message
+      if (pendingSendByThreadId[threadId]) {
+        try { setTurnErrorForThread(threadId, await checkPendingSend(threadId)) } catch { /* Keep the receipt and queue for later reconciliation. */ }
+      }
+    } finally {
+      if (submitted) {
+        try { await refreshControl(threadId); queuedMessagesByThreadId.value = await getThreadQueueState() }
+        catch { /* Keep visible items if reconciliation is temporarily unavailable. */ }
+      }
+      steeringQueueMessageId.value = ''; isSendingMessage.value = false
+    }
   }
 
   function primeSelectedThread(threadId: string, options: { persist?: boolean } = {}): void {
@@ -5938,6 +5735,7 @@ export function useDesktopState() {
     interruptSelectedThreadTurn,
     selectedThreadQueuedMessages,
     removeQueuedMessage,
+    steeringQueueMessageId,
     reorderQueuedMessage,
     steerQueuedMessage,
     setSelectedCollaborationMode,
@@ -5954,6 +5752,7 @@ export function useDesktopState() {
     pinProjectToTop,
     startPolling,
     stopPolling,
+    syncThreadStatus,
     primeSelectedThread,
   }
 }

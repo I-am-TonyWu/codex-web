@@ -9,7 +9,7 @@ export type ComposerSlashSkill = {
 export type ComposerSlashSuggestion =
   | {
       kind: 'command'
-      name: 'goal' | 'plan'
+      name: string
       description: string
     }
   | {
@@ -29,9 +29,16 @@ export function filterComposerSlashSuggestions(
 ): ComposerSlashSuggestion[] {
   const normalizedQuery = query.trim().replace(/^\/+/, '').toLowerCase()
   const suggestions: ComposerSlashSuggestion[] = []
-  const commands: Array<{ name: 'goal' | 'plan'; description: string }> = [
-    { name: 'goal', description: 'Set or manage the goal for this thread' },
-    { name: 'plan', description: 'Toggle plan mode for this thread' },
+  const commands: Array<{ name: string; description: string }> = [
+    { name: 'goal', description: '长时间运行任务直至达成目标' },
+    { name: 'plan', description: '分步计划模式' },
+    { name: 'compact', description: '压缩上下文历史释放空间' },
+    { name: 'schedule', description: '定时或周期性运行自动化任务' },
+    { name: 'browser', description: '自动化浏览器操作与网页交互' },
+    { name: 'grill-me', description: '交互式提问排查决策与方案漏洞' },
+    { name: 'teamwork', description: '多智能体自主协同团队协作' },
+    { name: 'learn', description: '沉淀经验与偏好供未来任务复用' },
+    { name: 'boost', description: '深度思考与多视角严谨验证' },
   ]
   const matchingCommands = commands.filter((command) => !normalizedQuery || command.name.includes(normalizedQuery))
 

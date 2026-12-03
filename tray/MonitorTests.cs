@@ -22,7 +22,11 @@ namespace CodexWebTray {
                 m.Enabled=false; m.Tick(now); Check(m.State==Lamp.Paused && !r.Running, "Manual stop: gray and process stopped");
                 m.Tick(now.AddSeconds(100)); Check(r.Starts==1, "Manual pause persists across monitoring ticks");
                 m.Enabled=true; m.Retry(); m.Tick(now); Check(m.State==Lamp.Healthy && r.Starts==2, "Enable resumes automatic management");
-                r.Desktop=false; m.Tick(now); Check(m.State==Lamp.Waiting && !r.Running, "Codex exits: stop owned backend and wait");
+                r.Desktop=false; m.Tick(now); Check(m.State==Lamp.Healthy && r.Running && r.Stops==1, "Desktop exit releases its writer without stopping the running web backend");
+                r.Desktop=true; m.Tick(now); Check(m.State==Lamp.Healthy && r.Starts==2, "Reopening the desktop does not restart the web backend");
+                r.Desktop=false; m.Enabled=false; m.Tick(now); Check(m.State==Lamp.Paused && !r.Running, "Manual stop still closes the web backend while the desktop is closed");
+                m.Enabled=true; m.Retry(); m.Tick(now); Check(m.State==Lamp.Healthy && r.Running && r.Starts==3, "An already started web service can restart with the desktop closed");
+                r.Running=false;
                 r.Desktop=true; r.FailStart=true; m.Tick(now); Check(m.State==Lamp.Error && !r.Running, "Launch failure: red");
                 int starts=r.Starts; m.Tick(now.AddSeconds(3)); Check(r.Starts==starts, "Failed launch backs off instead of thrashing");
                 r.FailStart=false; m.Tick(now.AddSeconds(31)); Check(m.State==Lamp.Healthy, "Automatic recovery after retry delay");

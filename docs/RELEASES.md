@@ -6,7 +6,8 @@
 
 | 版本 / Version | 类型 / Channel | 内容 / Changes | 下载 / Download |
 |---|---|---|---|
-| 1.6.2 | 最新 / Latest | 发送待确认恢复、过期终端注册恢复、控制版本校验与桌面占用提示 | [v1.6.2](https://github.com/I-am-TonyWu/codex-web/releases/tag/v1.6.2) |
+| 1.8.0 | 最新 / Latest | 桌面项目同步、历史加载提速、原对话写入恢复 | [v1.8.0](https://github.com/I-am-TonyWu/codex-web/releases/tag/v1.8.0) |
+| 1.6.2 | 正式版 / Stable | 发送待确认恢复、过期终端注册恢复、控制版本校验与桌面占用提示 | [v1.6.2](https://github.com/I-am-TonyWu/codex-web/releases/tag/v1.6.2) |
 | 1.6.1 | 历史稳定 / Historical stable | CLI 路径重新发现、持久分叉、90 MiB 上传、原生项目归属与已知限制 | [v1.6.1](https://github.com/I-am-TonyWu/codex-web/releases/tag/v1.6.1) |
 | 1.4.4 | 预览 / Pre-release | 自然语言工具摘要、折叠过程图片、固定任务状态、主机持有账户、Ctrl+Enter | [v1.4.4](https://github.com/I-am-TonyWu/codex-web/releases/tag/v1.4.4) |
 | 1.4.3.9 | 预览 / Pre-release | 桌面持有历史会话时通过本机协同通道发送、同步结果及审批 | [v1.4.3.9](https://github.com/I-am-TonyWu/codex-web/releases/tag/v1.4.3.9) |

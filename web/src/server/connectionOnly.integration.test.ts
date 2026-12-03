@@ -2,6 +2,7 @@ import { createServer, type Server } from 'node:http'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('../commandResolution.js', () => ({ resolveCodexCommand: () => process.execPath, resolveRipgrepCommand: () => null }))
@@ -23,13 +24,16 @@ const record=value=>fs.appendFileSync(path.join(home,'rpc-audit.jsonl'),JSON.str
 record({args:process.argv.slice(2)});
 rl.createInterface({input:process.stdin}).on('line',line=>{
  const msg=JSON.parse(line); if(!msg.id)return;
- record({method:msg.method,refreshToken:msg.params?.refreshToken,loginType:msg.params?.type});
+ record({method:msg.method,refreshToken:msg.params?.refreshToken,loginType:msg.params?.type,projectId:msg.params?.projectId});
  let result={};
  if(msg.method==='account/login/start') result={type:msg.params.type};
  if(msg.method==='account/read' && fs.existsSync(path.join(home,'hang-account'))) return;
  if(msg.method==='account/read') result={account:{type:'chatgpt',planType:'plus'}};
  if(msg.method==='thread/loaded/list') result={data:fs.existsSync(path.join(home,'busy'))?['busy-thread']:[]};
- if(msg.method==='project/list') result={data:[{id:'native-project',metadata:{'codex.localProjectId':'local-project'}}],nextCursor:null};
+ if(msg.method==='project/list') result={data:[
+   {id:'native-project',metadata:{'codex.localProjectId':'local-project'}},
+   {id:'native-desktop-project',metadata:{'codex.localProjectId':'desktop-project'}},
+ ],nextCursor:null};
  if(msg.method==='thread/metadata/update') {
    if(fs.existsSync(path.join(home,'fail-project'))) {process.stdout.write(JSON.stringify({id:msg.id,error:{code:-1,message:'fixture save failed'}})+'\n');return;}
    fs.writeFileSync(path.join(home,'membership.json'),JSON.stringify(msg.params.projectId||null));
@@ -106,6 +110,76 @@ describe('connection-only remote service', () => {
   it('reports HTTP health without starting an executor or requiring a signed-in account', async () => {
     expect(await request('/codex-api/health')).toEqual({ status: 200, body: { ok: true } })
     await expect(readFile(join(home, 'rpc-audit.jsonl'), 'utf8')).rejects.toThrow()
+  })
+
+  it('reads new desktop projects and chat assignments from the current settings database', async () => {
+    const jsonPath = join(home, '.codex-global-state.json')
+    const legacy = JSON.stringify({
+      'local-projects': { 'local-project': { name: '旧项目', rootPaths: [home] } },
+      'thread-project-assignments': { 'fixture-chat': { projectKind: 'local', projectId: 'local-project' } },
+    })
+    await writeFile(jsonPath, legacy)
+    const dbPath = join(home, '.codex-global-state.sqlite')
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec('CREATE TABLE settings (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (scope, key)) WITHOUT ROWID')
+      const insert = db.prepare('INSERT INTO settings (scope, key, value) VALUES (?, ?, ?)')
+      insert.run('global', 'local-projects', JSON.stringify({
+        'desktop-project': { name: '跨设备文件池', rootPaths: [home] },
+        'empty-project': { name: '新建项目', rootPaths: [] },
+        'g-p-cloud-project': { name: '云端项目', rootPaths: [home] },
+      }))
+      insert.run('global', 'project-order', JSON.stringify(['empty-project', 'desktop-project']))
+      insert.run('global', 'thread-project-assignments', JSON.stringify({
+        'fixture-chat': { projectKind: 'local', projectId: 'desktop-project' },
+      }))
+      insert.run('other', 'local-projects', JSON.stringify({ private: { name: '其他账户', rootPaths: [] } }))
+    } finally {
+      db.close()
+    }
+    const before = await readFile(dbPath)
+    const response = await request('/codex-api/workspace-roots-state')
+    expect(response.status).toBe(200)
+    expect(response.body.data.localProjects).toEqual([
+      expect.objectContaining({ id: 'desktop-project', name: '跨设备文件池', serverProjectId: 'native-desktop-project' }),
+      expect.objectContaining({ id: 'empty-project', name: '新建项目' }),
+    ])
+    expect(response.body.data.projectOrder).toEqual(['empty-project', 'desktop-project'])
+    expect(response.body.data.threadProjectAssignments).toEqual({ 'fixture-chat': 'desktop-project' })
+    expect(await readFile(dbPath)).toEqual(before)
+
+    const registered = (await request('/codex-api/control/register', { label: 'fixture' })).body.data
+    const identity = { 'x-codex-client': registered.id, 'x-codex-client-key': registered.key }
+    const started = await request('/codex-api/rpc', { method: 'thread/start', params: { projectId: 'desktop-project', cwd: home } }, identity)
+    expect(started.body.error).toBeUndefined()
+    const rpcAudit = (await readFile(join(home, 'rpc-audit.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+    expect(rpcAudit).toContainEqual({ method: 'thread/start', projectId: 'native-desktop-project' })
+
+    const state = (await request('/codex-api/control/state?threadId=fixture-chat', undefined, identity)).body.data
+    const owned = (await request('/codex-api/control/claim', { threadId: 'fixture-chat', epoch: state.epoch, version: state.version }, identity)).body.data
+    const headers = { ...identity, 'x-codex-control': JSON.stringify(owned.proof) }
+    const assigned = await request('/codex-api/thread-project', { threadId: 'fixture-chat', projectId: 'desktop-project' }, headers)
+    expect(assigned.status).toBe(200)
+    expect(JSON.parse(await readFile(join(home, 'membership.json'), 'utf8'))).toBe('native-desktop-project')
+    expect(await readFile(jsonPath, 'utf8')).toBe(legacy)
+    const unassigned = await request('/codex-api/thread-project', { threadId: 'fixture-chat', projectId: null }, headers)
+    expect(unassigned.status).toBe(200)
+    expect(JSON.parse(await readFile(join(home, 'membership.json'), 'utf8'))).toBeNull()
+    const updated = (await request('/codex-api/workspace-roots-state')).body.data
+    expect(updated.threadProjectAssignments).not.toHaveProperty('fixture-chat')
+    expect(updated.projectlessThreadIds).toContain('fixture-chat')
+
+    const renamed = await request('/codex-api/local-project', { type: 'rename', projectId: 'desktop-project', name: '已改名的项目' })
+    expect(renamed.status).toBe(200)
+    expect((await request('/codex-api/workspace-roots-state')).body.data.localProjects[0].name).toBe('已改名的项目')
+    expect(await readFile(jsonPath, 'utf8')).toBe(legacy)
+    const updatedDb = new DatabaseSync(dbPath, { readOnly: true })
+    try {
+      const other = updatedDb.prepare("SELECT value FROM settings WHERE scope = 'other' AND key = 'local-projects'").get()
+      expect(other?.value).toBe(JSON.stringify({ private: { name: '其他账户', rootPaths: [] } }))
+    } finally {
+      updatedDb.close()
+    }
   })
   it('ends a missing RPC reply without restarting the executor or resending the request', async () => {
     await request('/codex-api/rpc', { method: 'model/list', params: {} })

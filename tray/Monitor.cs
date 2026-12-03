@@ -17,11 +17,13 @@ namespace CodexWebTray {
         internal DateTime RetryAt = DateTime.MinValue;
         internal int Failures;
         readonly IServiceRuntime runtime;
+        bool startedService;
+        internal bool CanRun { get { return Desktop || startedService; } }
         internal Monitor(IServiceRuntime runtime) { this.runtime = runtime; }
         internal void Tick(DateTime now) {
             try {
                 Desktop = runtime.DesktopRunning();
-                if (!Enabled || !Desktop) {
+                if (!Enabled || !CanRun) {
                     runtime.Stop(); Failures = 0; RetryAt = DateTime.MinValue;
                     State = Enabled ? Lamp.Waiting : Lamp.Paused;
                     Detail = Enabled ? "等待 Codex 桌面程序启动" : "已手动关闭，自动启动已暂停";
@@ -30,12 +32,14 @@ namespace CodexWebTray {
                 if (!runtime.ServiceRunning) {
                     if (now < RetryAt) { State = Lamp.Error; return; }
                     runtime.Start();
+                    // The web service owns a separate Codex backend. It can continue after desktop exit.
+                    startedService = true;
                 }
                 if (runtime.Healthy()) {
-                    State = Lamp.Healthy; Detail = "Codex 已运行，网页服务正常";
+                    State = Lamp.Healthy; Detail = Desktop ? "Codex 已运行，网页服务正常" : "桌面 Codex 已退出，网页服务独立运行";
                     Failures = 0; RetryAt = DateTime.MinValue;
                 } else {
-                    State = Lamp.Error; Detail = "Codex 已运行，网页服务未就绪，正在检查";
+                    State = Lamp.Error; Detail = "网页服务未就绪，正在检查";
                     if (++Failures >= 5) {
                         Failures = 5;
                         RetryAt = now.AddSeconds(30);

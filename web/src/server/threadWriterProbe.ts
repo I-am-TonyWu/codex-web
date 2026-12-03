@@ -18,8 +18,8 @@ export async function recheckThreadWriter(threadId: string, rpc: Rpc) {
   }
   if (status === 'idle' || status === 'systemError') {
     // Checking should not leave a new idle writer behind or transfer a desktop task.
-    await rpc('codexui/thread/release', { threadId })
-    return { activity: 'idle', turnId: null }
+    const release = record(await rpc('codexui/thread/release', { threadId }))
+    return { activity: 'idle', turnId: null, writerReleased: release?.released === true }
   }
   const turn = Array.isArray(thread?.turns) ? [...thread.turns].reverse().map(record).find(t => t?.status === 'inProgress') : null
   return { activity: ['active', 'inProgress', 'running'].includes(String(status)) ? 'running' : 'unknown', turnId: typeof turn?.id === 'string' ? turn.id : null }

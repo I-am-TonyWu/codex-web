@@ -10,13 +10,13 @@
         <button
           class="automations-create"
           type="button"
-          title="Create a new automation"
+          :title="t('Create a new automation')"
           @click="emitCreateAutomation"
         >
-          New automation
+          {{ t('New automation') }}
         </button>
         <button class="automations-refresh" type="button" :disabled="isLoading" @click="loadAutomations">
-          {{ isLoading ? 'Refreshing...' : 'Refresh' }}
+          {{ isLoading ? t('Refreshing...') : t('Refresh') }}
         </button>
       </div>
     </div>
@@ -25,13 +25,13 @@
 
     <div v-if="isLoading && automationRows.length === 0" class="automations-empty">
       <IconTablerBolt class="automations-empty-icon" />
-      <p>Loading automations...</p>
+      <p>{{ t('Loading automations...') }}</p>
     </div>
 
     <div v-else-if="automationRows.length === 0" class="automations-empty">
       <IconTablerBolt class="automations-empty-icon" />
-      <p>No automations yet</p>
-      <span>Use a thread or project menu to add an automation.</span>
+      <p>{{ t('No automations yet') }}</p>
+      <span>{{ t('Use a thread or project menu to add an automation.') }}</span>
     </div>
 
     <div v-else class="automations-layout">
@@ -60,7 +60,7 @@
             <span class="automation-row-schedule">{{ row.scheduleLabel }}</span>
           </span>
           <button class="automation-edit-button" type="button" @click.stop="emitEditAutomation(row)">
-            Edit
+            {{ t('Edit') }}
           </button>
         </div>
       </section>
@@ -76,21 +76,21 @@
             <span>{{ selectedRow.scopeLabel }}</span>
           </div>
           <button class="automation-detail-edit" type="button" @click="emitEditAutomation(selectedRow)">
-            Edit
+            {{ t('Edit') }}
           </button>
         </div>
 
         <dl class="automation-detail-grid">
           <div>
-            <dt>Status</dt>
+            <dt>{{ t('Status') }}</dt>
             <dd>{{ statusLabel(selectedRow.automation.status) }}</dd>
           </div>
           <div>
-            <dt>Schedule</dt>
+            <dt>{{ t('Schedule') }}</dt>
             <dd>{{ selectedRow.scheduleLabel }}</dd>
           </div>
           <div>
-            <dt>Target</dt>
+            <dt>{{ t('Target') }}</dt>
             <dd :title="selectedRow.targetTitle">{{ selectedRow.targetLabel }}</dd>
           </div>
           <div>
@@ -112,8 +112,11 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { getProjectAutomationMap, getThreadAutomationMap } from '../../api/codexGateway'
 import type { UiProjectGroup, UiThreadAutomation, UiThreadAutomationStatus } from '../../types/codex'
+import { useUiLanguage } from '../../composables/useUiLanguage'
 import IconTablerBolt from '../icons/IconTablerBolt.vue'
 import IconTablerPlayerStopFilled from '../icons/IconTablerPlayerStopFilled.vue'
+
+const { t } = useUiLanguage()
 
 const props = defineProps<{
   groups: UiProjectGroup[]

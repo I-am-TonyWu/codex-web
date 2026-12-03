@@ -333,17 +333,17 @@
                         type="button"
                         @click="onCreateProjectWorktree(group.projectName)"
                       >
-                        New worktree
+                        {{ t('New worktree') }}
                       </button>
                       <button class="project-menu-item" type="button" @click="openRenameProjectMenu(group)">
-                        Rename project
+                        {{ t('Rename project') }}
                       </button>
                       <button
                         class="project-menu-item project-menu-item-danger"
                         type="button"
                         @click="onRemoveProject(group.projectName)"
                       >
-                        Remove
+                        {{ t('Remove') }}
                       </button>
                     </template>
                     <template v-else>
@@ -870,6 +870,7 @@
 </template>
 
 <script setup lang="ts">
+import { compareThreadRecency } from '../../utils/threadRecency'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { ComponentPublicInstance } from 'vue'
 import {
@@ -1300,7 +1301,7 @@ function isProjectlessThread(thread: UiThread): boolean {
 
 const filteredGroups = computed<UiProjectGroup[]>(() => {
   return props.groups.flatMap((group) => {
-    const threads = group.threads.filter((thread) => !isProjectlessThread(thread) && threadMatchesSearch(thread))
+    const threads = group.threads.filter((thread) => !isProjectlessThread(thread) && threadMatchesSearch(thread)).sort(compareThreadRecency)
     if (threads.length > 0) return [{ ...group, threads }]
     return !isSearchActive.value && group.threads.length === 0 ? [{ ...group, threads }] : []
   })

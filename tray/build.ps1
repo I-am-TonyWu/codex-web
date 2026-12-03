@@ -29,11 +29,15 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $trayVersion = [regex]::Match([IO.File]::ReadAllText("$sourceRoot\TrayApp.cs"), 'internal const string Version = "([^"]+)";').Groups[1].Value
 $payload = [IO.Compression.ZipFile]::OpenRead($archive)
 try {
-    $reader = [IO.StreamReader]::new($payload.GetEntry('app/dist/index.html').Open())
+    $entry = ($payload.Entries | Where-Object { $_.FullName -replace '\\','/' -eq 'app/dist/index.html' })
+    if (-not $entry) { throw 'Missing app/dist/index.html in payload' }
+    $reader = [IO.StreamReader]::new($entry.Open())
     try { $entryAsset = [regex]::Match($reader.ReadToEnd(), 'src="(/assets/[^"]+\.js)"').Groups[1].Value }
     finally { $reader.Dispose() }
     if (-not $trayVersion -or -not $entryAsset) { throw 'Missing tray version or frontend entry asset' }
-    $reader = [IO.StreamReader]::new($payload.GetEntry('app/dist' + $entryAsset).Open())
+    $assetEntry = ($payload.Entries | Where-Object { $_.FullName -replace '\\','/' -eq ('app/dist' + $entryAsset) })
+    if (-not $assetEntry) { throw "Missing entry asset $entryAsset in payload" }
+    $reader = [IO.StreamReader]::new($assetEntry.Open())
     try { $matchingVersion = $reader.ReadToEnd().Contains('"' + $trayVersion + '"') }
     finally { $reader.Dispose() }
     if (-not $matchingVersion) { throw "Payload frontend does not match tray $trayVersion. Rebuild the frontend, run tray/package.cjs with a fresh tray/payload, then build with -Repack." }

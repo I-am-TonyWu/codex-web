@@ -1,6 +1,35 @@
+import { randomUUID } from 'node:crypto'
+import type { WriterReleaseState } from './conversationControl.js'
+
 type Rpc = (method: string, params: unknown) => Promise<unknown>
 type Notification = { method: string; params: unknown }
 type CloseWaiter = { closed: Promise<boolean>; dispose: () => void }
+
+/** Untagged native close events are usable only within one uninterrupted load. */
+export class WriterReleaseTracker {
+  private readonly states = new Map<string, WriterReleaseState>()
+  private readonly ambiguous = new Set<string>()
+  constructor(private readonly changed: (threadId: string, state: WriterReleaseState) => void) {}
+  get(threadId: string) { return this.states.get(threadId) }
+  private set(threadId: string, state: WriterReleaseState) { this.states.set(threadId, state); this.changed(threadId, state); return state }
+  begin(threadId: string, connectionId: string) {
+    const current = this.states.get(threadId)
+    if (current?.status === 'pending' && current.connectionId === connectionId) return current
+    this.invalidate(threadId)
+    return this.set(threadId, { attemptId: randomUUID(), connectionId, status: 'pending' })
+  }
+  closed(threadId: string, connectionId: string) {
+    const state = this.states.get(threadId)
+    if (state?.connectionId === connectionId && state.status === 'pending' && !this.ambiguous.has(threadId)) this.set(threadId, { ...state, status: 'confirmed' })
+  }
+  invalidate(threadId: string) {
+    const state = this.states.get(threadId)
+    // A close delayed beyond a reload cannot be attributed to a later attempt.
+    if (state?.status === 'pending') this.ambiguous.add(threadId)
+    if (state && state.status !== 'invalidated') this.set(threadId, { ...state, status: 'invalidated' })
+  }
+  reset() { for (const id of this.states.keys()) this.invalidate(id); this.ambiguous.clear() }
+}
 
 function record(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' ? value as Record<string, unknown> : null
@@ -15,6 +44,7 @@ export function watchThreadClosed(
   let settle!: (closed: boolean) => void
   const closed = new Promise<boolean>(resolve => { settle = resolve })
   const unsubscribe = subscribe(notification => {
+    if (notification.method === 'web/host/changed') { settle(false); return }
     const params = record(notification.params)
     if (notification.method === 'thread/closed' && params?.threadId === threadId) settle(true)
   })

@@ -1,5 +1,26 @@
 import { describe, expect, it, vi } from 'vitest'
-import { ThreadWriterLifecycle, watchThreadClosed } from './threadWriterLifecycle'
+import { ThreadWriterLifecycle, WriterReleaseTracker, watchThreadClosed } from './threadWriterLifecycle'
+
+describe('release attempt visibility', () => {
+  it('retains a pending result for observers and accepts a late close only on its connection', () => {
+    const changed = vi.fn(), tracker = new WriterReleaseTracker(changed)
+    const attempt = tracker.begin('T', 'host-1')
+    tracker.closed('other', 'host-1'); tracker.closed('T', 'old-host')
+    expect(tracker.get('T')).toEqual(attempt)
+    tracker.closed('T', 'host-1')
+    expect(tracker.get('T')).toMatchObject({ status: 'confirmed', attemptId: attempt.attemptId })
+  })
+  it('invalidates on reload and never credits an ambiguous old close to a new attempt', () => {
+    const tracker = new WriterReleaseTracker(() => {})
+    tracker.begin('T', 'host-1'); tracker.invalidate('T')
+    expect(tracker.get('T')?.status).toBe('invalidated')
+    const second = tracker.begin('T', 'host-1'); tracker.closed('T', 'host-1')
+    expect(tracker.get('T')).toEqual(second)
+    tracker.reset(); tracker.begin('T', 'host-2'); tracker.closed('T', 'host-1')
+    expect(tracker.get('T')?.status).toBe('pending')
+    tracker.closed('T', 'host-2'); expect(tracker.get('T')?.status).toBe('confirmed')
+  })
+})
 
 const closedImmediately = () => ({ closed: Promise.resolve(true), dispose: vi.fn() })
 

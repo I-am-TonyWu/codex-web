@@ -15,7 +15,7 @@ export type CodexErrorCode =
   | 'control_client_expired'
   | 'delivery_uncertain'
 
-export const THREAD_WRITER_CONFLICT_MESSAGE = '此对话的写入权仍被另一个 Codex 后台会话占用。离开聊天页面后，后台也可能继续持有它。释放后可点“重试原对话”，继续使用同一条历史；也可点“在网页接续”创建独立分支。此条消息未发送。'
+export const THREAD_WRITER_CONFLICT_MESSAGE = '此对话的写入权仍被另一个 Codex 后台占用。此条消息未发送。若刚在桌面用过此对话，请等任务结束并正常退出桌面 Codex，再点“重试原对话”。草稿会保留，由你确认后发送。也可点“在网页接续”创建独立分支。'
 
 export function isThreadWriterConflict(value: unknown): boolean {
   if (value instanceof CodexApiError && value.code === 'thread_writer_conflict') return true

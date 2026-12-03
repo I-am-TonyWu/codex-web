@@ -7,7 +7,9 @@ const http = require('node:http');
 let syntheticProviderRequests = 0;
 const provider = http.createServer((req, res) => { syntheticProviderRequests++; req.resume(); setTimeout(() => { res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: { message: 'Synthetic provider fixture; no real model request', type: 'invalid_request_error' } })); }, 5000); });
 const home = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'codex-rpc-isolated-'));
-fs.writeFileSync(path.join(home, 'config.toml'), `[model_providers.fixture]
+fs.writeFileSync(path.join(home, 'config.toml'), `model = "gpt-6.1-sol"
+model_provider = "fixture"
+[model_providers.fixture]
 name = "Local fixture"
 base_url = "http://127.0.0.1:4199/v1"
 wire_api = "responses"
@@ -48,7 +50,7 @@ async function client(base, label, cookie = '') {
     },
     async claim(threadId, takeover = false, stop = false) {
       const state = await this.state(threadId);
-      const reply = await this.op('claim', { threadId, epoch: state.epoch, version: state.version, takeover, stop });
+      const reply = await this.op('claim', { threadId, epoch: state.epoch, version: state.version, takeover, stop, ...(stop ? { expectedTurnId: state.turnId, expectedConnectionId: state.connectionId } : {}) });
       assert.equal(reply.status, 200, JSON.stringify(reply)); this.proof = reply.data.proof; return reply.data;
     },
     async rpc(method, params, requestId = require('node:crypto').randomUUID()) {

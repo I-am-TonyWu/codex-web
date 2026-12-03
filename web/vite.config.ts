@@ -87,6 +87,26 @@ export default defineConfig({
     "import.meta.env.VITE_APP_VERSION": JSON.stringify(process.env.CODEX_WEB_BUILD_VERSION || appVersion),
     "import.meta.env.VITE_ROLLBACK_DEBUG_FALLBACK": JSON.stringify(viteRollbackDebugFallback),
   },
+  build: {
+    target: "es2022",
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (
+            id.includes("/node_modules/vue/")
+            || id.includes("\\node_modules\\vue\\")
+            || id.includes("/node_modules/@vue/")
+            || id.includes("\\node_modules\\@vue\\")
+            || id.includes("/node_modules/vue-router/")
+            || id.includes("\\node_modules\\vue-router\\")
+          ) {
+            return "vue-vendor";
+          }
+          return undefined;
+        },
+      },
+    },
+  },
   server: {
     host: "127.0.0.1",
     port: 5173,

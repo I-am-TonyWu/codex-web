@@ -33,7 +33,7 @@ export async function rpcCall<T>(method: string, params?: unknown): Promise<T> {
   const body: RpcRequestBody = { method, params: params ?? null }
   const headers = await rpcControlHeaders(method, params)
   const threadId = (params as { threadId?: string } | null)?.threadId
-  if (method === 'turn/start' && threadId) body.requestId = await sendRequestId(threadId, body.params)
+  if (['turn/start', 'turn/steer', 'codexui/queue/steer'].includes(method) && threadId) body.requestId = await sendRequestId(threadId, { method, params: body.params })
 
   let response: Response
   try {
@@ -97,6 +97,9 @@ export async function rpcCall<T>(method: string, params?: unknown): Promise<T> {
       method,
       status: response.status,
     })
+  }
+  if (['turn/steer', 'codexui/queue/steer'].includes(method) && (envelope.result as { turnId?: string } | null)?.turnId !== (params as { expectedTurnId?: string })?.expectedTurnId) {
+    throw new CodexApiError('补充结果未能确认属于原轮次，请核对历史，不会自动重发。', { code: 'delivery_uncertain', method })
   }
   if (threadId && body.requestId) clearPendingSend(threadId, body.requestId)
   const newId = (envelope.result as { thread?: { id?: string } } | null)?.thread?.id

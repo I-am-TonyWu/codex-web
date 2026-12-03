@@ -53,7 +53,32 @@ it('retains unresolved sends beyond retention and compacts completed journal row
 beforeEach(async () => { dir = await mkdtemp(join(tmpdir(), 'control-test-')); now = Date.now(); control = new ConversationControl(join(dir, 'receipts.jsonl'), () => now) })
 afterEach(async () => { await rm(dir, { recursive: true, force: true }) })
 function clients() { return [control.register('same-auth', '网页 A'), control.register('same-auth', '网页 B')] as const }
+it('journals supplements once and preserves turnId when a completed receipt is read again', async () => {
+  const [client] = clients(), initial = control.status('t', client)
+  const owned = await control.claim('t', client, initial.epoch, initial.version, false)
+  const action = vi.fn(async () => ({ turnId: 'R2' }))
+  const params = { method: 'turn/steer', params: { expectedTurnId: 'R2' } }
+  await expect(control.sendOnce('t', client, owned.proof, 'supplement-request-001', params, action)).resolves.toEqual({ turnId: 'R2' })
+  await expect(control.sendOnce('t', client, owned.proof, 'supplement-request-001', params, action)).resolves.toEqual({ turnId: 'R2' })
+  expect(action).toHaveBeenCalledTimes(1)
+})
+it('does not replay a supplement whose executor reply was lost', async () => {
+  const [client] = clients(), initial = control.status('t', client)
+  const owned = await control.claim('t', client, initial.epoch, initial.version, false)
+  const action = vi.fn(async () => { throw Error('codex RPC timed out: turn/steer; delivery may be uncertain') })
+  const params = { method: 'turn/steer', params: { expectedTurnId: 'R2' } }
+  await expect(control.sendOnce('t', client, owned.proof, 'supplement-request-002', params, action)).rejects.toThrow('timed out')
+  await expect(control.sendOnce('t', client, owned.proof, 'supplement-request-002', params, action)).rejects.toMatchObject({ code: 'delivery_uncertain' })
+  expect(await control.receipt('supplement-request-002', client)).toMatchObject({ state: 'pending' })
+  expect(action).toHaveBeenCalledTimes(1)
+})
 describe('browser control and executor handoff', () => {
+  it('ignores an old completion while a different turn is running', () => {
+    const [a] = clients()
+    control.activity('t', 'running', 'R2')
+    control.activity('t', 'idle', 'R1')
+    expect(control.status('t', a)).toMatchObject({ activity: 'running', turnId: 'R2' })
+  })
   it('viewing never claims; explicit takeover fences all stale mutations and heartbeats', async () => {
     const [a, b] = clients(); const initial = control.status('t', a)
     expect(initial.owner).toBeNull()

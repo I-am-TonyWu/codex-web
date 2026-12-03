@@ -32,6 +32,23 @@ function setup() {
 afterEach(() => { for (const b of open.splice(0)) b.close(); vi.useRealTimers(); vi.unstubAllEnvs() })
 
 describe('desktop coordination preserves the original writer', () => {
+  it('detects a replacement snapshot after structurally shared updates', async () => {
+    vi.useFakeTimers()
+    const { bridge, ipc, emit } = setup()
+    await bridge.attach(threadId)
+    emit.mockClear()
+    ipc.patches([{ op: 'replace', path: ['title'], value: 'Renamed' }])
+    await vi.advanceTimersByTimeAsync(110)
+    expect(emit.mock.calls.map(c => c[0].method)).toEqual(['web/thread/desktopUpdated'])
+    const replacement = state()
+    replacement.turns[0]!.items[0]!.text = '替换后的历史'
+    ipc.snapshot(replacement, 3)
+    await vi.advanceTimersByTimeAsync(110)
+    expect(emit.mock.calls.map(c => c[0])).toContainEqual(expect.objectContaining({
+      method: 'item/completed',
+      params: expect.objectContaining({ turnId: 'old', item: expect.objectContaining({ text: '替换后的历史' }) }),
+    }))
+  })
   it('keeps idle cleanup working after a reset and reconnect', async () => {
     vi.useFakeTimers()
     const { bridge, ipc, emit } = setup()
@@ -60,6 +77,21 @@ describe('desktop coordination preserves the original writer', () => {
     expect(ipc.request.mock.calls.map(c => c[0])).toEqual(['thread-owner-discovery', 'thread-follower-read-model-settings'])
     await bridge.rpc(threadId, 'thread/resume', {})
     expect(ipc.request).toHaveBeenCalledTimes(2)
+  })
+  it.each(['desktop owner', 'IPC socket'])('discards stale ownership and approvals when the %s disconnects', async source => {
+    const { bridge, ipc, emit } = setup()
+    await bridge.attach(threadId)
+    ipc.patches([{ op: 'add', path: ['requests', 0], value: { id: 'pending', method: 'item/tool/requestUserInput', params: {} } }])
+    expect(bridge.listPending()).toHaveLength(1)
+    if (source === 'desktop owner') {
+      ipc.onBroadcast({ method: 'client-status-changed', params: { status: 'disconnected', clientId: 'desktop-owner' } })
+    } else ipc.onDisconnect()
+    expect(bridge.has(threadId)).toBe(false)
+    expect(bridge.hasActiveWork()).toBe(false)
+    expect(bridge.listPending()).toHaveLength(0)
+    expect(emit.mock.calls.map(c => c[0].method)).toContain('web/thread/desktopDisconnected')
+    expect(await bridge.attach(threadId)).toBe(true)
+    expect(ipc.request.mock.calls.filter(([method]) => method === 'thread-follower-start-turn')).toHaveLength(0)
   })
   it('manual send goes once with the web permission defaults and desktop-compatible text', async () => {
     const { bridge, ipc } = setup(); await bridge.attach(threadId)
@@ -128,6 +160,20 @@ describe('desktop coordination preserves the original writer', () => {
     await vi.advanceTimersByTimeAsync(110)
     expect(emit.mock.calls.filter(c => c[0].method === 'turn/completed')).toHaveLength(1)
     expect(emit.mock.calls.some(c => c[0].params?.item?.id === 'old-message')).toBe(false)
+  })
+  it('emits incremental agentMessage deltas while desktop item status is inProgress', async () => {
+    vi.useFakeTimers()
+    const { bridge, ipc, emit } = setup(); await bridge.attach(threadId)
+    await vi.advanceTimersByTimeAsync(110); emit.mockClear()
+    ipc.patches([{ op: 'add', path: ['turns', 1], value: { turnId: 'live-turn', status: 'inProgress', items: [{ id: 'live-msg', type: 'agentMessage', status: 'inProgress', text: 'Hello ' }] } }])
+    await vi.advanceTimersByTimeAsync(110)
+    expect(emit.mock.calls.map(c => c[0].method)).toEqual(['turn/started', 'item/started', 'item/agentMessage/delta', 'web/thread/desktopUpdated'])
+    expect(emit.mock.calls.find(c => c[0].method === 'item/agentMessage/delta')?.[0].params.delta).toBe('Hello ')
+    emit.mockClear()
+    ipc.patches([{ op: 'replace', path: ['turns', 1, 'items', 0, 'text'], value: 'Hello world' }], 2, 3)
+    await vi.advanceTimersByTimeAsync(110)
+    expect(emit.mock.calls.map(c => c[0].method)).toEqual(['item/agentMessage/delta', 'web/thread/desktopUpdated'])
+    expect(emit.mock.calls[0]?.[0].params.delta).toBe('world')
   })
   it('routes an approval to its native ID and resolves only after native state changes', async () => {
     const { bridge, ipc, emit } = setup(); await bridge.attach(threadId)

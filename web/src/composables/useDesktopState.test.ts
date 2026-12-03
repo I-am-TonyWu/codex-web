@@ -1,4 +1,4 @@
-const controlMocks = vi.hoisted(() => ({ recheckWriterControl: vi.fn(), conversationStates: {} }))
+const controlMocks = vi.hoisted(() => ({ recheckWriterControl: vi.fn(), refreshControl: vi.fn(), checkPendingSend: vi.fn(), pendingSendByThreadId: {}, conversationStates: {} }))
 vi.mock('../api/conversationControl', async () => ({ ...controlMocks, conversationStates: (await import('vue')).reactive(controlMocks.conversationStates) }))
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
@@ -45,6 +45,8 @@ const gatewayMocks = vi.hoisted(() => ({
   setWorkspaceRootsState: vi.fn(),
   startThread: vi.fn(),
   startThreadTurn: vi.fn(),
+  steerThreadTurn: vi.fn(),
+  steerQueuedTurn: vi.fn(),
   subscribeCodexNotifications: vi.fn(),
 }))
 
@@ -88,6 +90,10 @@ function installTestWindow(initialStorage: Record<string, string> = {}) {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  gatewayMocks.steerThreadTurn.mockReset().mockResolvedValue('R2')
+  gatewayMocks.steerQueuedTurn.mockReset().mockResolvedValue({ turnId: 'R2' })
+  controlMocks.refreshControl.mockResolvedValue({ activity: 'running', turnId: 'R2' })
+  gatewayMocks.setThreadQueueState.mockResolvedValue(undefined)
   controlMocks.recheckWriterControl.mockResolvedValue({ activity: 'idle' })
   gatewayMocks.releaseIdleThreadWriter.mockResolvedValue(false)
   gatewayMocks.getThreadDetail.mockResolvedValue({ model: 'gpt-6.1-sol', modelProvider: 'openai', messages: [], inProgress: false, activeTurnId: '', hasMoreOlder: false, turnIndexByTurnId: {} })
@@ -101,6 +107,170 @@ afterEach(() => {
 })
 
 describe('desktop writer conflict', () => {
+  it.each(['queue', 'steer'] as const)('honors explicit %s mode with a pending tool question and leaves answers to the question panel', async mode => {
+    installTestWindow()
+    let notification!: (value: { method: string; params: unknown }) => void
+    gatewayMocks.subscribeCodexNotifications.mockImplementation(handler => { notification = handler; return vi.fn() })
+    gatewayMocks.getPendingServerRequests.mockResolvedValue([])
+    gatewayMocks.replyToServerRequest.mockResolvedValue(undefined)
+    const state = useDesktopState(); state.primeSelectedThread('question-mode'); state.startPolling()
+    notification({ method: 'turn/started', params: { threadId: 'question-mode', turn: { id: 'R2', status: 'inProgress' } } })
+    notification({ method: 'server/request', params: { id: 41, method: 'item/tool/requestUserInput', params: {
+      threadId: 'question-mode', turnId: 'R2', itemId: 'q1', questions: [{ id: 'q1', header: 'Question', question: 'Choose?', options: [] }],
+    } } })
+    await state.sendMessageToSelectedThread('future instruction', [], [], mode)
+    expect(gatewayMocks.replyToServerRequest).not.toHaveBeenCalled()
+    expect(gatewayMocks.startThreadTurn).not.toHaveBeenCalled()
+    if (mode === 'queue') {
+      expect(state.selectedThreadQueuedMessages.value[0]?.text).toBe('future instruction')
+      expect(gatewayMocks.steerThreadTurn).not.toHaveBeenCalled()
+    } else expect(gatewayMocks.steerThreadTurn).toHaveBeenCalledWith('question-mode', 'R2', 'future instruction', [], [], [])
+    await state.respondToPendingServerRequest({ id: 41, result: { answers: { q1: { answers: ['explicit answer'] } } } })
+    expect(gatewayMocks.replyToServerRequest).toHaveBeenCalledTimes(1)
+    state.stopPolling()
+  })
+  it('keeps queued content when the row supplement is rejected and uses the dedicated queue operation', async () => {
+    installTestWindow()
+    const rows = ['A', 'B'].map(id => ({ id, text: id, imageUrls: [], skills: [], fileAttachments: [], collaborationMode: 'default' }))
+    gatewayMocks.getThreadQueueState.mockResolvedValue({ 'row-test': rows })
+    gatewayMocks.steerQueuedTurn.mockRejectedValue(new Error('round changed'))
+    let notification!: (value: { method: string; params: unknown }) => void
+    gatewayMocks.subscribeCodexNotifications.mockImplementation(handler => { notification = handler; return vi.fn() })
+    const state = useDesktopState(); state.primeSelectedThread('row-test'); state.startPolling()
+    notification({ method: 'turn/started', params: { threadId: 'row-test', turn: { id: 'R2', status: 'inProgress' } } })
+    await vi.waitFor(() => expect(state.selectedThreadQueuedMessages.value).toHaveLength(2))
+    await state.steerQueuedMessage('A')
+    expect(gatewayMocks.steerQueuedTurn).toHaveBeenCalledWith('row-test', 'A', 'R2')
+    expect(gatewayMocks.steerThreadTurn).not.toHaveBeenCalled()
+    expect(gatewayMocks.setThreadQueueState).not.toHaveBeenCalled()
+    expect(state.selectedThreadQueuedMessages.value).toEqual(rows)
+    expect(state.isSendingMessage.value).toBe(false)
+    state.stopPolling()
+  })
+  it('ignores an older queue refresh after a local enqueue', async () => {
+    installTestWindow()
+    let release!: (state: unknown) => void, notification!: (value: { method: string; params: unknown }) => void
+    gatewayMocks.getThreadQueueState.mockImplementationOnce(() => new Promise(resolve => { release = resolve }))
+    gatewayMocks.subscribeCodexNotifications.mockImplementation(handler => { notification = handler; return vi.fn() })
+    const state = useDesktopState(); state.primeSelectedThread('queue-read-race'); state.startPolling()
+    notification({ method: 'turn/started', params: { threadId: 'queue-read-race', turn: { id: 'R2', status: 'inProgress' } } })
+    await vi.waitFor(() => expect(release).toBeDefined())
+    await state.sendMessageToSelectedThread('keep new queue item', [], [], 'queue')
+    release({}); await Promise.resolve(); await Promise.resolve()
+    expect(state.selectedThreadQueuedMessages.value[0]?.text).toBe('keep new queue item')
+    state.stopPolling()
+  })
+  it('waits for the pending queue save before promoting a newly queued row', async () => {
+    installTestWindow()
+    let notification!: (value: { method: string; params: unknown }) => void, saved!: () => void
+    gatewayMocks.subscribeCodexNotifications.mockImplementation(handler => { notification = handler; return vi.fn() })
+    const state = useDesktopState(); state.primeSelectedThread('save-before-steer'); state.startPolling()
+    notification({ method: 'turn/started', params: { threadId: 'save-before-steer', turn: { id: 'R2', status: 'inProgress' } } })
+    await vi.waitFor(() => expect(gatewayMocks.getThreadQueueState).toHaveBeenCalled())
+    gatewayMocks.setThreadQueueState.mockImplementationOnce(() => new Promise<void>(resolve => { saved = resolve }))
+    await state.sendMessageToSelectedThread('new row', [], [], 'queue')
+    await vi.waitFor(() => expect(saved).toBeDefined())
+    const id = state.selectedThreadQueuedMessages.value[0]!.id, sending = state.steerQueuedMessage(id)
+    await Promise.resolve(); expect(gatewayMocks.steerQueuedTurn).not.toHaveBeenCalled()
+    saved(); await sending
+    expect(gatewayMocks.steerQueuedTurn).toHaveBeenCalledWith('save-before-steer', id, 'R2')
+    state.stopPolling()
+  })
+  it('supplements the captured active round once and keeps explicit queueing for the next round', async () => {
+    installTestWindow()
+    let notification!: (value: { method: string; params: unknown }) => void
+    gatewayMocks.subscribeCodexNotifications.mockImplementation(handler => { notification = handler; return vi.fn() })
+    const state = useDesktopState()
+    state.primeSelectedThread('steer-test'); state.startPolling()
+    notification({ method: 'turn/started', params: { threadId: 'steer-test', turn: { id: 'R2', status: 'inProgress' } } })
+    await state.sendMessageToSelectedThread('same round', [], [], 'steer')
+    expect(gatewayMocks.steerThreadTurn).toHaveBeenCalledWith('steer-test', 'R2', 'same round', [], [], [])
+    expect(gatewayMocks.startThreadTurn).not.toHaveBeenCalled()
+    expect(gatewayMocks.resumeThread).not.toHaveBeenCalled()
+    await state.sendMessageToSelectedThread('next round', [], [], 'queue')
+    expect(gatewayMocks.steerThreadTurn).toHaveBeenCalledTimes(1)
+    expect(state.selectedThreadQueuedMessages.value[0]?.text).toBe('next round')
+    state.stopPolling()
+  })
+  it.each(['轮次已改变', '发送结果待核对'])('rejects a failed supplement without a new turn or clearing the active task: %s', async message => {
+    installTestWindow()
+    let notification!: (value: { method: string; params: unknown }) => void
+    gatewayMocks.subscribeCodexNotifications.mockImplementation(handler => { notification = handler; return vi.fn() })
+    gatewayMocks.steerThreadTurn.mockRejectedValue(new Error(message))
+    const state = useDesktopState()
+    state.primeSelectedThread('steer-test'); state.startPolling()
+    notification({ method: 'turn/started', params: { threadId: 'steer-test', turn: { id: 'R2', status: 'inProgress' } } })
+    await expect(state.sendMessageToSelectedThread('retain draft', [], [], 'steer')).rejects.toThrow(message)
+    expect(gatewayMocks.startThreadTurn).not.toHaveBeenCalled()
+    expect(state.selectedThreadTaskStatus.value).toBe('inProgress')
+    expect(state.isSendingMessage.value).toBe(false)
+    state.stopPolling()
+  })
+  it('rejects another click while the original supplement is still being submitted', async () => {
+    installTestWindow()
+    let notification!: (value: { method: string; params: unknown }) => void
+    gatewayMocks.subscribeCodexNotifications.mockImplementation(handler => { notification = handler; return vi.fn() })
+    let finish!: () => void
+    gatewayMocks.steerThreadTurn.mockImplementation(() => new Promise<void>(resolve => { finish = resolve }))
+    const state = useDesktopState(); state.primeSelectedThread('double-click'); state.startPolling()
+    notification({ method: 'turn/started', params: { threadId: 'double-click', turn: { id: 'R2', status: 'inProgress' } } })
+    const first = state.sendMessageToSelectedThread('once', [], [], 'steer')
+    await vi.waitFor(() => expect(gatewayMocks.steerThreadTurn).toHaveBeenCalledTimes(1))
+    await expect(state.sendMessageToSelectedThread('twice', [], [], 'steer')).rejects.toThrow('正在发送')
+    expect(gatewayMocks.steerThreadTurn).toHaveBeenCalledTimes(1)
+    finish(); await first; state.stopPolling()
+  })
+  it('sorts project chats by recent activity even when the desktop stores a different order', () => {
+    const recent = { ...thread('recent', '/project'), createdAtIso: '2026-01-01', updatedAtIso: '2026-11-23' }
+    const old = { ...thread('old', '/project'), createdAtIso: '2026-11-22', updatedAtIso: '2026-11-22' }
+    const roots: WorkspaceRootsState = { order: [], labels: {}, active: [], projectOrder: ['p'], localProjects: [{ id: 'p', name: 'Project', rootPaths: ['/project'] }], projectThreadOrders: { p: ['old', 'recent'] } }
+    const source = [{ projectName: 'project', threads: [old, recent] }]
+    expect(filterGroupsByWorkspaceRoots(source, roots)[0]?.threads.map(row => row.id)).toEqual(['recent', 'old'])
+    expect(roots.projectThreadOrders?.p).toEqual(['old', 'recent'])
+    expect(source[0]?.threads[0]?.id).toBe('old')
+  })
+  it('updates project recency from a new turn event, without treating history reads as activity', async () => {
+    installTestWindow()
+    const roots: WorkspaceRootsState = { order: [], active: [], labels: {}, projectOrder: ['p'], localProjects: [{ id: 'p', name: 'Project', rootPaths: ['/project'] }] }
+    gatewayMocks.getWorkspaceRootsState.mockResolvedValue(roots)
+    gatewayMocks.getThreadGroupsPage.mockResolvedValue({ groups: [{ projectName: 'project', threads: [
+      { ...thread('old', '/project'), updatedAtIso: '2026-11-01T00:00:00Z' },
+      { ...thread('recent', '/project'), updatedAtIso: '2026-11-22T00:00:00Z' },
+    ] }], nextCursor: null })
+    let notification!: (value: { method: string; params: unknown; atIso: string }) => void
+    gatewayMocks.subscribeCodexNotifications.mockImplementation(handler => { notification = handler; return vi.fn() })
+    const state = useDesktopState(); await state.refreshAll({ includeSelectedThreadMessages: false })
+    expect(state.projectGroups.value[0]?.threads.map(row => row.id)).toEqual(['recent', 'old'])
+    state.startPolling()
+    notification({ method: 'turn/started', params: { threadId: 'old', turn: { id: 'R2', status: 'inProgress' } }, atIso: '2026-11-23T00:00:00Z' })
+    expect(state.projectGroups.value[0]?.threads.map(row => row.id)).toEqual(['old', 'recent'])
+    state.stopPolling()
+  })
+  it('keeps the frontend running while stop confirmation is pending and ignores an old completion', async () => {
+    installTestWindow()
+    gatewayMocks.setThreadQueueState.mockResolvedValue(undefined)
+    let notification!: (value: { method: string; params: unknown }) => void
+    gatewayMocks.subscribeCodexNotifications.mockImplementation(handler => { notification = handler; return vi.fn() })
+    let finish!: () => void
+    gatewayMocks.interruptThreadTurn.mockImplementation(() => new Promise<void>(resolve => { finish = resolve }))
+    const state = useDesktopState()
+    state.primeSelectedThread('stop-test'); state.startPolling()
+    notification({ method: 'turn/started', params: { threadId: 'stop-test', turn: { id: 'R2', status: 'inProgress' } } })
+    const stopping = state.interruptSelectedThreadTurn()
+    expect(state.isInterruptingTurn.value).toBe(true)
+    expect(state.selectedThreadTaskStatus.value).toBe('inProgress')
+    notification({ method: 'turn/completed', params: { threadId: 'stop-test', turn: { id: 'R1', status: 'completed' } } })
+    expect(state.selectedThreadTaskStatus.value).toBe('inProgress')
+    expect(state.isInterruptingTurn.value).toBe(true)
+    notification({ method: 'turn/completed', params: { threadId: 'stop-test', turn: { id: 'R2', status: 'completed' } } })
+    notification({ method: 'turn/started', params: { threadId: 'stop-test', turn: { id: 'R3', status: 'inProgress' } } })
+    finish(); await stopping
+    expect(state.selectedThreadTaskStatus.value).toBe('inProgress')
+    expect(state.isInterruptingTurn.value).toBe(false)
+    expect(gatewayMocks.interruptThreadTurn).toHaveBeenCalledWith('stop-test', 'R2')
+    state.stopPolling()
+    gatewayMocks.interruptThreadTurn.mockResolvedValue(undefined)
+  })
   it('updates the sidebar from desktop snapshots and control polling without a web-started turn', async () => {
     installTestWindow()
     const id = 'desktop-status'
@@ -127,6 +297,35 @@ describe('desktop writer conflict', () => {
     expect(gatewayMocks.resumeThread).not.toHaveBeenCalled()
     expect(gatewayMocks.startThreadTurn).not.toHaveBeenCalled()
   })
+  it('refreshes control immediately for web turns while skipping control refresh for desktopSyncOnly rollout updates', async () => {
+    installTestWindow()
+    const id = 'control-sync-test'
+    gatewayMocks.getThreadGroupsPage.mockResolvedValue({ groups: [{ projectName: 'project', threads: [thread(id, '/tmp/project')] }], nextCursor: null })
+    let notification!: (value: { method: string; params: unknown }) => void
+    gatewayMocks.subscribeCodexNotifications.mockImplementation(handler => { notification = handler; return vi.fn() })
+    const state = useDesktopState()
+    await state.refreshAll({ includeSelectedThreadMessages: false })
+    state.primeSelectedThread(id)
+    state.startPolling()
+    controlMocks.refreshControl.mockClear()
+
+    notification({ method: 'turn/started', params: { threadId: id, turn: { id: 'desk-1', status: 'inProgress' }, executionSource: 'desktop', desktopSyncOnly: true } })
+    expect(state.selectedThreadTaskStatus.value).toBe('inProgress')
+    expect(controlMocks.refreshControl).not.toHaveBeenCalled()
+
+    notification({ method: 'turn/completed', params: { threadId: id, turn: { id: 'desk-1', status: 'completed' }, executionSource: 'desktop', desktopSyncOnly: true } })
+    expect(state.selectedThreadTaskStatus.value).toBe('completed')
+    expect(controlMocks.refreshControl).not.toHaveBeenCalled()
+
+    notification({ method: 'turn/started', params: { threadId: id, turn: { id: 'web-1', status: 'inProgress' } } })
+    expect(controlMocks.refreshControl).toHaveBeenCalledTimes(1)
+    expect(controlMocks.refreshControl).toHaveBeenCalledWith(id)
+
+    notification({ method: 'turn/completed', params: { threadId: id, turn: { id: 'web-1', status: 'interrupted' } } })
+    expect(state.selectedThreadTaskStatus.value).toBe('interrupted')
+    expect(controlMocks.refreshControl).toHaveBeenCalledTimes(2)
+    state.stopPolling()
+  })
   it('browses history without acquiring a writer', async () => {
     installTestWindow()
     const state = useDesktopState()
@@ -135,6 +334,26 @@ describe('desktop writer conflict', () => {
     expect(gatewayMocks.getThreadDetail).toHaveBeenCalledWith('history-only')
     expect(gatewayMocks.resumeThread).not.toHaveBeenCalled()
     expect(gatewayMocks.startThreadTurn).not.toHaveBeenCalled()
+  })
+
+  it('loads a directly opened conversation while the sidebar and queue are still loading', async () => {
+    installTestWindow()
+    let finishQueue!: (value: {}) => void
+    gatewayMocks.getThreadQueueState.mockImplementationOnce(() => new Promise(resolve => { finishQueue = resolve }))
+    gatewayMocks.getThreadGroupsPage.mockResolvedValueOnce({ groups: [], nextCursor: null })
+    const state = useDesktopState()
+    state.primeSelectedThread('direct-history')
+    const startup = state.refreshAll({ includeSelectedThreadMessages: true })
+    try {
+      expect(gatewayMocks.getThreadDetail).toHaveBeenCalledWith('direct-history')
+      expect(gatewayMocks.getThreadGroupsPage).toHaveBeenCalledTimes(1)
+      expect(gatewayMocks.resumeThread).not.toHaveBeenCalled()
+    } finally {
+      await Promise.resolve()
+      finishQueue({})
+      await startup
+    }
+    expect(gatewayMocks.getThreadDetail).toHaveBeenCalledTimes(1)
   })
 
   it('reconnects the original after release and preserves the rejected draft without sending', async () => {
@@ -204,6 +423,21 @@ describe('desktop writer conflict', () => {
 })
 
 describe('filterGroupsByWorkspaceRoots', () => {
+  it('keeps updated project and worktree IDs even without a new activity timestamp', async () => {
+    const state = useDesktopState()
+    const first = thread('stable', 'C:/proj')
+    const roots: WorkspaceRootsState = { order: [], labels: {}, active: [], projectOrder: ['alpha'],
+      localProjects: [{ id: 'alpha', name: '项目', rootPaths: ['C:/proj'], serverProjectId: 'native-alpha' }] }
+    gatewayMocks.getWorkspaceRootsState.mockResolvedValue(roots)
+    gatewayMocks.getThreadGroupsPage.mockResolvedValue({ groups: [{ projectName: 'proj', threads: [first] }], nextCursor: null })
+    await state.syncThreadStatus({ force: true })
+    expect(state.projectGroups.value[0]?.threads[0]?.hasWorktree).toBe(false)
+    gatewayMocks.getThreadGroupsPage.mockResolvedValue({ groups: [{ projectName: 'proj', threads: [
+      { ...first, projectId: 'native-alpha', hasWorktree: true },
+    ] }], nextCursor: null })
+    await state.syncThreadStatus({ force: true })
+    expect(state.projectGroups.value[0]?.threads[0]).toMatchObject({ projectId: 'native-alpha', hasWorktree: true })
+  })
   it('refreshes project names, ordering and removals while preserving the last sidebar on network failure', async () => {
     const state = useDesktopState()
     const roots: WorkspaceRootsState = { order: ['/tmp/alpha'], labels: {}, active: [], projectOrder: ['alpha'], localProjects: [{ id: 'alpha', name: '初始名称', rootPaths: ['/tmp/alpha'] }] }
@@ -247,7 +481,7 @@ describe('filterGroupsByWorkspaceRoots', () => {
       { ...thread('legacyChat', '/tmp/outside'), projectId: null },
     ] }]
     expect(filterGroupsByWorkspaceRoots(source, state).map(group => [group.projectName, group.threads.map(item => item.id)])).toEqual([
-      ['legacy', ['moved', 'legacyChat']], ['Projectless', ['removed']],
+      ['legacy', ['legacyChat', 'moved']], ['Projectless', ['removed']],
     ])
   })
   it('keeps same-name modern projects separate and chooses the most specific registered root', () => {
@@ -1389,6 +1623,246 @@ describe('provider model selection', () => {
     await state.loadMessages('missing-thread')
     expect(gatewayMocks.getThreadDetail).toHaveBeenCalledTimes(1)
     expect(gatewayMocks.resumeThread).not.toHaveBeenCalled()
+  })
+
+  it('streams live AI deltas immediately, preserves spaces in reasoning, and protects live output across transient mid-turn reads', async () => {
+    installTestWindow()
+    const scheduledTimeouts: Array<{ ms: number; cb: () => void }> = []
+    vi.mocked(window.setTimeout).mockImplementation(((callback: TimerHandler, ms?: number) => {
+      if (typeof callback === 'function') {
+        if ((ms ?? 0) <= 500) {
+          void Promise.resolve().then(() => callback())
+        } else {
+          scheduledTimeouts.push({ ms: ms ?? 0, cb: () => callback() })
+        }
+      }
+      return scheduledTimeouts.length + 1
+    }) as typeof window.setTimeout)
+
+    let notificationHandler: ((notification: { method: string; params?: unknown }) => void) | undefined
+    gatewayMocks.subscribeCodexNotifications.mockImplementation((handler) => {
+      notificationHandler = handler as typeof notificationHandler
+      return vi.fn()
+    })
+
+    const group = {
+      projectName: 'proj',
+      threads: [thread('t-stream', '/tmp/proj'), thread('t-bg', '/tmp/proj')],
+    }
+    gatewayMocks.getThreadGroupsPage.mockResolvedValue({ groups: [group], nextCursor: null })
+    gatewayMocks.getAvailableCollaborationModes.mockResolvedValue([{ value: 'default', label: 'Default' }])
+    gatewayMocks.getSkillsList.mockResolvedValue([])
+    gatewayMocks.getAccountRateLimits.mockResolvedValue(null)
+    gatewayMocks.getWorkspaceRootsState.mockResolvedValue({ order: ['/tmp/proj'], labels: {}, active: ['/tmp/proj'], projectOrder: [] })
+    gatewayMocks.getThreadTitleCache.mockResolvedValue({ titles: {} })
+    gatewayMocks.getThreadQueueState.mockResolvedValue({})
+    gatewayMocks.getPendingServerRequests.mockResolvedValue([])
+    gatewayMocks.getCurrentModelConfig.mockResolvedValue({
+      model: 'gpt-5.4-mini',
+      providerId: '',
+      reasoningEffort: 'medium',
+      speedMode: 'standard',
+    })
+    gatewayMocks.getAvailableModelIds.mockResolvedValue(['gpt-5.4-mini'])
+    gatewayMocks.resumeThread.mockResolvedValue({
+      threadId: 't-stream',
+      model: 'gpt-5.4-mini',
+      modelProvider: 'openai',
+      readOnly: false,
+    })
+
+    let resolveTurnStart!: (turnId: string) => void
+    gatewayMocks.startThreadTurn.mockImplementation(() => new Promise<string>((resolve) => {
+      resolveTurnStart = resolve
+    }))
+
+    gatewayMocks.getThreadDetail.mockResolvedValue({
+      model: 'gpt-5.4-mini',
+      modelProvider: 'openai',
+      messages: [],
+      inProgress: false,
+      activeTurnId: '',
+      hasMoreOlder: false,
+      turnIndexByTurnId: {},
+    })
+
+    const state = useDesktopState()
+    state.startPolling()
+    await state.refreshAll({ includeSelectedThreadMessages: false, awaitAncillaryRefreshes: true })
+    await state.selectThread('t-stream')
+
+    // Send on selected thread shows optimistic user message immediately before RPC finishes
+    const sendPromise = state.sendMessageToSelectedThread('stream test')
+    await nextTick()
+    expect(state.messages.value.map((m) => `${m.role}:${m.text}`)).toEqual(['user:stream test'])
+
+    resolveTurnStart('turn-live-1')
+    await sendPromise
+
+    // Simulate turn/started + reasoning deltas (with trailing whitespace) + agent deltas
+    notificationHandler!({
+      method: 'turn/started',
+      params: { threadId: 't-stream', turn: { id: 'turn-live-1', status: 'inProgress' } },
+    })
+    notificationHandler!({
+      method: 'item/reasoning/textDelta',
+      params: { threadId: 't-stream', itemId: 'r-1', delta: 'step 1 ' },
+    })
+    notificationHandler!({
+      method: 'item/reasoning/textDelta',
+      params: { threadId: 't-stream', itemId: 'r-1', delta: 'next' },
+    })
+    expect(state.selectedLiveOverlay.value?.reasoningText).toBe('step 1 next')
+
+    // Background thread receives deltas before selection (must not be dropped)
+    notificationHandler!({
+      method: 'item/started',
+      params: { threadId: 't-bg', item: { type: 'agentMessage', id: 'bg-a-1', text: 'BG ' } },
+    })
+    notificationHandler!({
+      method: 'item/agentMessage/delta',
+      params: { threadId: 't-bg', itemId: 'bg-a-1', delta: 'live' },
+    })
+
+    notificationHandler!({
+      method: 'item/started',
+      params: { threadId: 't-stream', item: { type: 'agentMessage', id: 'a-live-1', text: 'Hello ' } },
+    })
+    notificationHandler!({
+      method: 'item/agentMessage/delta',
+      params: { threadId: 't-stream', itemId: 'a-live-1', delta: 'world' },
+    })
+    expect(state.messages.value.some((m) => m.id === 'a-live-1' && m.text === 'Hello world')).toBe(true)
+
+    // Mid-turn transient read returning inProgress: false must NOT wipe live AI output
+    gatewayMocks.getThreadDetail.mockResolvedValueOnce({
+      model: 'gpt-5.4-mini',
+      modelProvider: 'openai',
+      messages: [{ id: 'u-1', role: 'user', text: 'stream test', messageType: 'userMessage' }],
+      inProgress: false,
+      activeTurnId: '',
+      hasMoreOlder: false,
+      turnIndexByTurnId: {},
+    })
+    await state.loadMessages('t-stream', { silent: true, force: true })
+    expect(state.messages.value.some((m) => m.id === 'a-live-1' && m.text === 'Hello world')).toBe(true)
+    expect(state.selectedThread.value?.inProgress).toBe(true)
+
+    // Turn completion triggers forced reload even within 2s reuse window
+    gatewayMocks.getThreadDetail.mockResolvedValue({
+      model: 'gpt-5.4-mini',
+      modelProvider: 'openai',
+      messages: [
+        { id: 'u-1', role: 'user', text: 'stream test', messageType: 'userMessage' },
+        { id: 'a-final-1', role: 'assistant', text: 'Hello world', messageType: 'agentMessage' },
+      ],
+      inProgress: false,
+      activeTurnId: '',
+      hasMoreOlder: false,
+      turnIndexByTurnId: {},
+    })
+    notificationHandler!({
+      method: 'turn/completed',
+      params: { threadId: 't-stream', turn: { id: 'turn-live-1', status: 'completed' } },
+    })
+    await vi.waitFor(() => {
+      expect(state.selectedThread.value?.inProgress).toBe(false)
+      expect(state.messages.value.filter((m) => m.role === 'assistant').map((m) => m.text)).toEqual(['Hello world'])
+    })
+
+    // Background thread kept its live message until selected
+    await state.selectThread('t-bg')
+    expect(state.messages.value.some((m) => m.id === 'bg-a-1' && m.text === 'BG live')).toBe(true)
+    state.stopPolling()
+  })
+
+  it('syncs desktop messages via item/completed, desktopUpdated notifications, and syncThreadStatus', async () => {
+    installTestWindow()
+    vi.mocked(window.setTimeout).mockImplementation(((callback: TimerHandler, ms?: number) => {
+      if (typeof callback === 'function' && (ms ?? 0) <= 500) {
+        void Promise.resolve().then(() => callback())
+      }
+      return 1
+    }) as typeof window.setTimeout)
+
+    let notificationHandler: ((notification: { method: string; params?: unknown }) => void) | undefined
+    gatewayMocks.subscribeCodexNotifications.mockImplementation((handler) => {
+      notificationHandler = handler as typeof notificationHandler
+      return vi.fn()
+    })
+
+    gatewayMocks.getThreadGroupsPage.mockResolvedValue({
+      groups: [{ projectName: 'proj', threads: [thread('t-sync', '/tmp/proj')] }],
+      nextCursor: null,
+    })
+    gatewayMocks.getAvailableCollaborationModes.mockResolvedValue([{ value: 'default', label: 'Default' }])
+    gatewayMocks.getSkillsList.mockResolvedValue([])
+    gatewayMocks.getAccountRateLimits.mockResolvedValue(null)
+    gatewayMocks.getWorkspaceRootsState.mockResolvedValue({ order: ['/tmp/proj'], labels: {}, active: ['/tmp/proj'], projectOrder: [] })
+    gatewayMocks.getThreadTitleCache.mockResolvedValue({ titles: {} })
+    gatewayMocks.getThreadQueueState.mockResolvedValue({})
+    gatewayMocks.getPendingServerRequests.mockResolvedValue([])
+    gatewayMocks.getCurrentModelConfig.mockResolvedValue({
+      model: 'gpt-5.4-mini',
+      providerId: '',
+      reasoningEffort: 'medium',
+      speedMode: 'standard',
+    })
+    gatewayMocks.getAvailableModelIds.mockResolvedValue(['gpt-5.4-mini'])
+    gatewayMocks.getThreadDetail.mockResolvedValue({
+      model: 'gpt-5.4-mini',
+      modelProvider: 'openai',
+      messages: [],
+      inProgress: false,
+      activeTurnId: '',
+      hasMoreOlder: false,
+      turnIndexByTurnId: {},
+    })
+
+    const state = useDesktopState()
+    state.startPolling()
+    await state.refreshAll({ includeSelectedThreadMessages: false, awaitAncillaryRefreshes: true })
+    await state.selectThread('t-sync')
+
+    const callsBeforeDesktop = gatewayMocks.getThreadDetail.mock.calls.length
+    notificationHandler!({
+      method: 'item/completed',
+      params: {
+        threadId: 't-sync',
+        executionSource: 'desktop',
+        item: { type: 'UserMessage', id: 'desk-u-1', content: [{ type: 'text', text: 'From Desktop' }] },
+      },
+    })
+    expect(state.messages.value.some((m) => m.id === 'desk-u-1' && m.text === 'From Desktop')).toBe(true)
+
+    gatewayMocks.getThreadDetail.mockResolvedValue({
+      model: 'gpt-5.4-mini',
+      modelProvider: 'openai',
+      messages: [
+        { id: 'desk-u-1', role: 'user', text: 'From Desktop', messageType: 'userMessage' },
+        { id: 'desk-a-1', role: 'assistant', text: 'Synced Reply', messageType: 'agentMessage' },
+      ],
+      inProgress: false,
+      activeTurnId: '',
+      hasMoreOlder: false,
+      turnIndexByTurnId: {},
+    })
+    notificationHandler!({
+      method: 'web/thread/desktopUpdated',
+      params: { threadId: 't-sync', status: { type: 'idle' }, executionSource: 'desktop' },
+    })
+    await vi.waitFor(() => {
+      expect(gatewayMocks.getThreadDetail.mock.calls.length).toBeGreaterThan(callsBeforeDesktop)
+      expect(state.messages.value.map((m) => `${m.role}:${m.text}`)).toEqual([
+        'user:From Desktop',
+        'assistant:Synced Reply',
+      ])
+    })
+
+    const callsBeforeForceSync = gatewayMocks.getThreadDetail.mock.calls.length
+    await state.syncThreadStatus({ force: true })
+    expect(gatewayMocks.getThreadDetail.mock.calls.length).toBeGreaterThan(callsBeforeForceSync)
+    state.stopPolling()
   })
 })
 

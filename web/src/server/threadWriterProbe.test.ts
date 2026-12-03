@@ -8,8 +8,14 @@ describe('explicit writer recheck', () => {
       .mockResolvedValueOnce({ released: true })
     expect(await recheckThreadWriter('t', rpc)).toEqual({ activity: 'external', turnId: null })
     expect(rpc).toHaveBeenCalledTimes(1)
-    expect(await recheckThreadWriter('t', rpc)).toEqual({ activity: 'idle', turnId: null })
+    expect(await recheckThreadWriter('t', rpc)).toEqual({ activity: 'idle', turnId: null, writerReleased: true })
     expect(rpc.mock.calls.map(c => c[0])).toEqual(['thread/resume', 'thread/resume', 'codexui/thread/release'])
+  })
+  it.each([false, undefined])('reports idle work separately from an unconfirmed release %s', async released => {
+    const rpc = vi.fn().mockResolvedValueOnce({ thread: { status: { type: 'idle' } } })
+      .mockResolvedValueOnce({ released })
+    expect(await recheckThreadWriter('t', rpc)).toEqual({ activity: 'idle', turnId: null, writerReleased: false })
+    expect(rpc.mock.calls.map(c => c[0])).toEqual(['thread/resume', 'codexui/thread/release'])
   })
   it('never releases a running turn or hides an unknown failure', async () => {
     const rpc = vi.fn().mockResolvedValueOnce({ thread: { status: { type: 'active' }, turns: [{ id: 'turn', status: 'inProgress' }] } })

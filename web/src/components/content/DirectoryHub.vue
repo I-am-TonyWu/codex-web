@@ -66,7 +66,7 @@
         </div>
       </div>
       <div v-if="!supportsPlugins" class="directory-empty">
-        Plugin APIs unavailable in this Codex CLI. Update Codex CLI to use plugin catalog features.
+        Plugin APIs unavailable in this environment.
       </div>
       <div v-else-if="pluginError" class="directory-error">{{ pluginError }}</div>
       <div v-else-if="isLoadingPlugins" class="directory-loading">{{ t('Loading plugins...') }}</div>
@@ -147,7 +147,7 @@
         </div>
       </div>
       <div v-if="!supportsApps" class="directory-empty">
-        Apps APIs unavailable in this Codex CLI. Update Codex CLI to manage apps.
+        Apps APIs unavailable in this environment.
       </div>
       <div v-else-if="appError" class="directory-error">{{ appError }}</div>
       <div v-else-if="isLoadingApps" class="directory-loading">{{ t('Loading apps...') }}</div>
@@ -207,7 +207,7 @@
             </button>
             <div v-if="isMcpSectionOpen" class="skills-embedded-body">
               <div v-if="!supportsMcps" class="directory-empty">
-                MCP status APIs unavailable in this Codex CLI. Update Codex CLI to inspect MCP servers.
+                MCP status APIs unavailable in this environment.
               </div>
               <div v-else-if="mcpError" class="directory-error">{{ mcpError }}</div>
               <div v-else-if="isLoadingMcps" class="directory-loading">Loading MCP servers...</div>

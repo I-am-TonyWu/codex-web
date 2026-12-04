@@ -15,7 +15,7 @@ Customized from [friuns2/codex-mobile](https://github.com/friuns2/codex-mobile) 
 
 Read the [changes since the last public release](docs/CHANGELOG-1.8.0.md), [host migration guide](migration/README.md), and [Windows sandbox guidance](docs/WINDOWS-SANDBOX.md).
 
-- [Download the Windows x64 release](https://github.com/I-am-TonyWu/codex-web/releases/latest). Choose `CodexWebTray.exe`, not GitHub's automatically generated source archive.
+- [Download the Windows x64 release](https://github.com/I-am-TonyWu/codex-web/releases/latest). Under Assets, download the `.exe` whose name starts with `CodexWebTray`, not GitHub's automatically generated source archive.
 - Windows 10/11 x64 with .NET Framework 4.8 and a working, signed-in Codex Windows desktop installation.
 - The EXE includes Node.js and the web runtime. **It does not include Codex itself, accounts, tokens, passwords, or personal workspaces.**
 - The host must be able to reach the services required by Codex. Remote devices connect to your host's web interface and do not need Codex installed. Workplace networks may still restrict access to your domain.
@@ -26,7 +26,7 @@ Read the [changes since the last public release](docs/CHANGELOG-1.8.0.md), [host
 Desktop project synchronization supports modern project IDs, names, ordering, empty projects, and explicit thread membership. Visible pages check project metadata approximately every five seconds and refresh on foreground return. Project roots and historical thread working directories remain separate. ChatGPT cloud chat projects are outside the local work backend.
 
 1. Open Codex on the host, sign in, and confirm it works.
-2. Place `CodexWebTray.exe` in a permanent directory such as `C:\Tools\codex-web\` and run it. If you move it after enabling autostart, update autostart from Settings.
+2. Place the downloaded `.exe` in a permanent directory such as `C:\Tools\codex-web\` and run it. If you move it after enabling autostart, update autostart from Settings.
 3. Find its notification-area icon (possibly under hidden icons), right-click, and choose **设置 / Settings**. The current application UI is primarily Chinese.
 4. Use **修改网页密码 / Change web password** to set an 8–20 character password. A password is generated on first launch; reset it here before logging in instead of searching for the generated value.
 5. Select **打开网页 / Open web** and sign in at `http://127.0.0.1:18923/`.

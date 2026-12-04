@@ -15,7 +15,7 @@
 
 本次版本相较上次公开版的[完整更新说明](docs/CHANGELOG-1.8.0.md)；跨主机搬迁见[迁移工具和步骤](migration/README.md)。Windows 沙箱问题见[沙箱修复说明](docs/WINDOWS-SANDBOX.md)。
 
-- [下载 Windows x64 托盘程序](https://github.com/I-am-TonyWu/codex-web/releases/latest)。下载 `CodexWebTray.exe`，不要把 GitHub 自动生成的 Source code 压缩包当作安装程序。
+- [下载 Windows x64 托盘程序](https://github.com/I-am-TonyWu/codex-web/releases/latest)。在 Assets（发布附件）中下载文件名以 `CodexWebTray` 开头的 `.exe`，不要把 GitHub 自动生成的 Source code 压缩包当作安装程序。
 - Windows 10/11 x64、.NET Framework 4.8；需要已安装、登录并能正常工作的 Codex Windows 桌面客户端。
 - 发布 EXE 内置 Node.js 和网页运行文件，无需单独安装 Node.js。**不包含 Codex 客户端、账号、Token、密码或个人工作目录。**
 - 主机必须能访问 Codex 所需的网络服务。远端通过自建网页连接主机，无需在远端安装 Codex；公司网络仍可能阻止自建域名或相关连接。
@@ -24,7 +24,7 @@
 ## 本机快速开始
 
 1. 在主机上打开 Codex，完成登录，确认桌面客户端能够正常使用。
-2. 把 `CodexWebTray.exe` 放在固定目录，例如 `C:\Tools\codex-web\`，双击启动。开启自启后移动 EXE，应重新设置自启路径。
+2. 把刚下载的 `.exe` 放在固定目录，例如 `C:\Tools\codex-web\`，双击启动。开启自启后移动 EXE，应重新设置自启路径。
 3. 在通知区域找到托盘图标；也可能在“显示隐藏的图标”里。右键选择 **设置**。
 4. 在 **修改网页密码** 中设置自己的密码：8–20 个字符。首次启动会生成初始密码，通过设置窗口重设后使用即可，不需要查找初始密码。
 5. 点击 **打开网页**，访问 `http://127.0.0.1:18923/`，使用网页密码登录。

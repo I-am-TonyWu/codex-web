@@ -14,6 +14,10 @@ import { isRemoteAccountMutation, remoteAccountReadParams, REMOTE_ACCOUNT_DISABL
 import { buildAppServerArgs, buildWebTurnPermissionOverrides } from './appServerRuntimeConfig.js'
 import { normalizeCodexTurnInput } from '../shared/codexTurnInput.js'
 import { ThreadWriterLifecycle, WriterReleaseTracker, watchThreadClosed } from './threadWriterLifecycle.js'
+import { createSidebarDirectory } from './sidebarDirectory.js'
+import type { SidebarEntry } from '../shared/sidebarDirectory.js'
+import { readThreadTextPreview } from './threadTextPreview.js'
+import { matchesIndexedRollout, readIndexedCommand, readIndexedThreadPage, type IndexedThreadPage } from './indexedThreadHistory.js'
 import { stopConfirmedTurn, type StopTarget } from './conversationStop.js'
 import { recheckThreadWriter } from './threadWriterProbe.js'
 import { DesktopThreadBridge } from './desktopThreadBridge.js'
@@ -24,13 +28,15 @@ import { ConversationControl, ControlError, controlCookieScope, type ControlProo
 import { callRpcWithRateLimitDecodeRecovery } from './rateLimitDecodeRecovery.js'
 import { handleReviewRoutes } from './reviewGit.js'
 import { disposeSkillTranslations } from './skillPresentation.js'
-import { ExtensionCatalog } from './extensionCatalog.js'
+import { ExtensionCatalog, localPluginListParams } from './extensionCatalog.js'
 import { handleSkillsRoutes, invalidateInstalledSkillsCache } from './skillsRoutes.js'
 import { updateJsonState, parseJsonState, readStateSnapshot as readWorkspaceStateSnapshot, replaceFileSnapshot, serializeFileUpdate } from './jsonState.js'
 import { ExpiringSnapshot } from './expiringSnapshot.js'
+import { createWorkspaceRead } from './workspaceRead.js'
+import { createWorkspaceIndex } from './workspaceIndex.js'
 import { readRequestBody, HttpError, isRequestOriginAllowed } from './requestPolicy.js'
 import { readUploadedFile } from './fileUploads.js'
-import { rememberForkedThread, forgetForkedThread, includeForkedThreads } from './forkedThreads.js'
+import { rememberForkedThread, forgetForkedThread, includeForkedThreads, nameForkedThread } from './forkedThreads.js'
 import {
   FREE_MODE_DEFAULT_MODEL,
   getCachedFreeModels,
@@ -53,6 +59,7 @@ import {
   mergeSessionSkillInputsIntoTurns,
   mergeSessionSkillInputsIntoTurnsFromMap,
   readCachedSessionSkillInputsByTurn,
+  readSessionSkillInputsInRange,
   parseApplyPatchInput,
   readCachedSessionFileChangeFallback,
   collectFileChangesForTurns,
@@ -165,7 +172,7 @@ const DEFAULT_API_PERF_MS_THRESHOLD = 300
 const DEFAULT_API_PERF_BODY_MB_THRESHOLD = 1
 const MB_DIVISOR = 1024 * 1024
 
-async function mergeSessionSkillInputsIntoThreadResult(result: unknown): Promise<unknown> {
+async function mergeSessionSkillInputsIntoThreadResult(result: unknown, indexed?: IndexedThreadPage): Promise<unknown> {
   const record = asRecord(result)
   const thread = asRecord(record?.thread)
   const turns = Array.isArray(thread?.turns) ? thread.turns : null
@@ -175,7 +182,9 @@ async function mergeSessionSkillInputsIntoThreadResult(result: unknown): Promise
   }
 
   try {
-    const skillsByTurnId = await readCachedSessionSkillInputsByTurn(sessionPath)
+    const skillsByTurnId = indexed?.byteRange
+      ? await readSessionSkillInputsInRange(sessionPath, indexed.byteRange)
+      : await readCachedSessionSkillInputsByTurn(sessionPath)
     const mergedTurns = mergeSessionSkillInputsIntoTurnsFromMap(turns, skillsByTurnId)
     if (mergedTurns === turns) return result
     return {
@@ -297,6 +306,113 @@ function trimThreadTurnsInRpcResult(method: string, result: unknown): unknown {
       ...thread,
       turns: turns.slice(startTurnIndex),
     },
+  }
+}
+
+function omitMcpOutputFromConversation(result: unknown): unknown {
+  const record = asRecord(result)
+  const thread = asRecord(record?.thread)
+  if (!record || !thread || !Array.isArray(thread.turns)) return result
+  const turns = thread.turns.map((turn) => {
+    const entry = asRecord(turn)
+    if (!entry || !Array.isArray(entry.items)) return turn
+    return { ...entry, items: entry.items.filter(item => asRecord(item)?.type !== 'mcpToolCall') }
+  })
+  return { ...record, thread: { ...thread, turns } }
+}
+
+function deferLargeCommandDetails(result: unknown): unknown {
+  const record = asRecord(result)
+  const thread = asRecord(record?.thread)
+  if (!record || !thread || !Array.isArray(thread.turns)) return result
+  const turns = thread.turns.map((turn) => {
+    const entry = asRecord(turn)
+    if (!entry || !Array.isArray(entry.items)) return turn
+    const hasTurnId = Boolean(readNonEmptyString(entry.id))
+    const items = entry.items.filter(item => asRecord(item)?.type !== 'webSearch').map(item => {
+      const command = asRecord(item)
+      if (command?.type !== 'commandExecution') return item
+      const display = { ...command }
+      delete display.commandActions
+      if (command.status === 'inProgress' || !hasTurnId || !readNonEmptyString(command.id)) return display
+      const text = typeof command.command === 'string' ? command.command : ''
+      const output = typeof command.aggregatedOutput === 'string' ? command.aggregatedOutput : ''
+      const commandTrimmed = text.length > 1024
+      if (!commandTrimmed && output.length <= 2048) return display
+      return {
+        ...display,
+        command: commandTrimmed ? text.slice(0, 1024) + '…' : text,
+        aggregatedOutput: '',
+        commandTrimmed,
+        detailsDeferred: true,
+      }
+    })
+    return { ...entry, items }
+  })
+  return { ...record, thread: { ...thread, turns } }
+}
+
+function limitInitialConversationBytes(result: unknown): unknown {
+  const record = asRecord(result)
+  const thread = asRecord(record?.thread)
+  const turns = Array.isArray(thread?.turns) ? thread.turns : []
+  if (!record || !thread || turns.length <= 1) return result
+  const byteBudget = 96 * 1024
+  let first = turns.length - 1
+  let bytes = Buffer.byteLength(JSON.stringify(turns[first]))
+  while (first > 0 && bytes < byteBudget) {
+    bytes += Buffer.byteLength(JSON.stringify(turns[first - 1]))
+    if (bytes > byteBudget) break
+    first--
+  }
+  if (first === 0) return result
+  const startTurnIndex = typeof record.threadTurnStartIndex === 'number' ? record.threadTurnStartIndex : 0
+  return { ...record, threadTurnStartIndex: startTurnIndex + first, thread: { ...thread, turns: turns.slice(first) } }
+}
+
+async function readProjectedThreadResult(appServer: AppServerProcess, home: string, threadId: string,
+  beforeTurnId: string, limit: number, knownMetadata?: Record<string, unknown>): Promise<{ result: unknown; page: IndexedThreadPage } | null> {
+  const page = readIndexedThreadPage(home, threadId, beforeTurnId, limit)
+  if (!page) return null
+  try {
+    const metadata = knownMetadata ?? asRecord(await appServer.rpc('thread/read', { threadId, includeTurns: false }))
+    const thread = asRecord(metadata?.thread)
+    if (!metadata || !thread || thread.id !== threadId || thread.historyMode !== 'paginated'
+      || !matchesIndexedRollout(page.rollout, thread.path)) return null
+    const status = asRecord(thread.status)?.type
+    const isActive = status === 'active' || status === 'running' || status === 'inProgress'
+    const turns = page.turns.map((turn, index) => turn.status === 'inProgress'
+      && (beforeTurnId || !isActive || index !== page.turns.length - 1) ? { ...turn, status: 'interrupted' } : turn)
+    return { result: { ...metadata, thread: { ...thread, turns }, threadTurnStartIndex: page.startTurnIndex }, page }
+  } catch {
+    return null
+  }
+}
+
+async function readHistoryCacheStamp(appServer: AppServerProcess, threadId: string, beforeTurnId: string, limit: number) {
+  if (!threadId) return
+  try {
+    const metadata = asRecord(await appServer.rpc('thread/read', { threadId, includeTurns: false }))
+    const thread = asRecord(metadata?.thread)
+    const path = readNonEmptyString(thread?.path)
+    const status = asRecord(thread?.status)?.type
+    if (!metadata || !thread || thread.id !== threadId || !path || typeof status !== 'string'
+      || ['active', 'running', 'inProgress'].includes(status)) return
+
+    const readVersion = () => {
+      const file = statSync(path, { bigint: true })
+      if (!file.isFile()) return ''
+      const fields = [file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs].map(String)
+      return createHash('sha256').update(JSON.stringify([
+        beforeTurnId ? 'history-page-v3' : 'history-head-v4', threadId, beforeTurnId, limit, path, status, thread.updatedAt, thread.model, thread.modelProvider, ...fields,
+      ])).digest('hex')
+    }
+    const revision = readVersion()
+    return revision ? { metadata, path, revision, current: () => {
+      try { return readVersion() === revision } catch { return false }
+    } } : undefined
+  } catch {
+    return undefined
   }
 }
 
@@ -3271,6 +3387,8 @@ const FIRST_LAUNCH_PLUGINS_CARD_DISMISSED_KEY = 'first-launch-plugins-card-dismi
 const THREAD_QUEUE_STATE_KEY = 'thread-queue-state'
 
 type StoredQueuedMessage = {
+  model?: string
+  serviceTier?: 'priority' | 'fast' | 'default'
   id: string
   text: string
   imageUrls: string[]
@@ -3332,6 +3450,9 @@ function normalizeStoredQueuedMessage(value: unknown): StoredQueuedMessage | nul
     imageUrls: normalizeStringArray(record.imageUrls),
     skills: normalizeNamedPathItems(record.skills),
     fileAttachments: normalizeFileAttachments(record.fileAttachments),
+    ...(typeof record.model === 'string' && record.model.trim() ? { model: record.model.trim() } : {}),
+    ...((record.serviceTier === 'priority' || record.serviceTier === 'fast' || record.serviceTier === 'default')
+      ? { serviceTier: record.serviceTier } : {}),
     collaborationMode: record.collaborationMode === 'plan' ? 'plan' : 'default',
   }
 }
@@ -3987,6 +4108,21 @@ const MERGEABLE_ITEM_TYPES = new Set([
   'fileChange',
 ])
 
+function ccSwitchSignature(): string | null {
+  const home = getCodexHomeDir()
+  try {
+    const config = readFileSync(join(home, 'config.toml'), 'utf8').split(/^\s*\[/m, 1)[0]
+    const catalog = config.match(/^\s*model_catalog_json\s*=\s*(.+)$/m)?.[1]
+    if (!catalog?.includes('cc-switch-model-catalog.json')) return ''
+    const endpoint = config.match(/^\s*openai_base_url\s*=\s*(.+)$/m)?.[1] ?? ''
+    const data = readFileSync(join(home, 'cc-switch-model-catalog.json'))
+    if (!Array.isArray(JSON.parse(data.toString('utf8')).models)) return null
+    return createHash('sha256').update(catalog).update(endpoint).update(data).digest('hex')
+  } catch {
+    return null
+  }
+}
+
 class AppServerProcess {
   constructor(private readonly control?: ConversationControl) {}
   private generation = ''
@@ -4008,6 +4144,8 @@ class AppServerProcess {
   private chatgptAuthRefreshPromise: Promise<ChatgptAuthTokensRefreshResponse> | null = null
   private hostAuthError = ''
   private activeConfigSignature = ''
+  private catalogSignature: string | null = null
+  private rpcSequence = 0
   private readonly writerLifecycle = new ThreadWriterLifecycle()
   private readonly idleResumeTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly releaseTracker = new WriterReleaseTracker((threadId, state) => this.emitNotification({ method: 'web/thread/writerReleaseState', params: { threadId, state } }))
@@ -4108,6 +4246,7 @@ class AppServerProcess {
 
     this.stopping = false
     const config = this.buildAppServerConfig()
+    this.catalogSignature = ccSwitchSignature()
     this.activeConfigSignature = this.getAppServerConfigSignature(config)
     const invocation = getSpawnInvocation(this.getCodexCommand(), config.args)
     const spawnEnv = Object.keys(config.env).length > 0
@@ -4620,7 +4759,15 @@ class AppServerProcess {
       params = { ...request, input: normalizeCodexTurnInput(request.input),
         ...(method === 'turn/start' ? buildWebTurnPermissionOverrides(typeof request.cwd === 'string' ? request.cwd : '') : {}) }
     }
+    const sequence = ++this.rpcSequence
     this.disposeIfConfigChanged()
+    if (method === 'model/list' && !asRecord(params)?.cursor && this.initialized) {
+      const signature = ccSwitchSignature()
+      if (signature !== null && signature !== this.catalogSignature && !this.pending.size) {
+        const busy = await this.hasActiveWork().catch(() => true)
+        if (!busy && sequence === this.rpcSequence && !this.pending.size) this.dispose()
+      }
+    }
     try { await this.ensureInitialized() } catch (error) {
       if (method === 'turn/start') throw new ControlError('request_not_sent', `执行后台尚未就绪，消息未发送：${getErrorMessage(error, '无法连接 Codex')}`)
       throw error
@@ -5105,6 +5252,8 @@ export class BackendQueueProcessor {
       input,
     }
     if (expectedTurnId) return { ...params, expectedTurnId }
+    if (turn.message.model) params.model = turn.message.model
+    if (turn.message.serviceTier) params.serviceTier = turn.message.serviceTier
     if (dedupedFileAttachments.length > 0) {
       params.attachments = dedupedFileAttachments.map((f) => ({ label: f.label, path: f.path, fsPath: f.fsPath }))
     }
@@ -5114,7 +5263,7 @@ export class BackendQueueProcessor {
       params.collaborationMode = {
         mode: turn.message.collaborationMode,
         settings: {
-          model: settings.model,
+          model: turn.message.model || settings.model,
           reasoning_effort: settings.reasoningEffort,
           developer_instructions: null,
         },
@@ -5289,6 +5438,8 @@ class MethodCatalog {
 type CodexBridgeMiddleware = ((req: IncomingMessage, res: ServerResponse, next: () => void) => Promise<void>) & {
   dispose: () => void
   subscribeNotifications: (listener: (value: { method: string; params: unknown; atIso: string }) => void) => () => void
+  workspaceRead: ReturnType<typeof createWorkspaceRead>
+  sidebarDirectory: ReturnType<typeof createSidebarDirectory>
 }
 
 type SharedBridgeState = {
@@ -5324,7 +5475,9 @@ function getSharedBridgeState(): SharedBridgeState {
   const extensions = new ExtensionCatalog(appServer)
   const terminalManager = new ThreadTerminalManager()
   appServer.onNotification((notification) => {
+    if (notification.method === 'skills/changed' || notification.method === 'account/updated') extensions.invalidate()
     if (notification.method === 'web/host/changed') {
+      extensions.invalidate()
       control.hostChanged()
       if (asRecord(notification.params)?.resetQueues) backendQueueProcessor.pauseAll()
       return
@@ -5373,12 +5526,57 @@ function getSharedBridgeState(): SharedBridgeState {
   return created
 }
 
+function sidebarEntries(data: unknown[]): SidebarEntry[] {
+  const entries = new Map<string, SidebarEntry>()
+  for (const item of data) {
+    const thread = asRecord(item)
+    const id = readNonEmptyString(thread?.id)
+    if (!thread || !id) continue
+    const prior = entries.get(id)
+    if (prior && Number(prior.updatedAt) >= Number(thread.updatedAt)) continue
+    const lastTurn = Array.isArray(thread.turns) ? asRecord(thread.turns.at(-1)) : null
+    entries.set(id, {
+      id, name: thread.name, title: thread.title, preview: thread.preview, cwd: thread.cwd,
+      createdAt: thread.createdAt, updatedAt: thread.updatedAt, projectId: thread.projectId,
+      status: thread.status, inProgress: thread.inProgress === true || lastTurn?.status === 'inProgress',
+      turnStatus: thread.turnStatus, isWorktree: thread.isWorktree, worktree: thread.worktree,
+      worktreeId: thread.worktreeId, worktreePath: thread.worktreePath,
+    })
+  }
+  return [...entries.values()]
+}
+
+export function compactRpcResult(method: string, result: unknown): unknown {
+  const record = asRecord(result)
+  if (method === 'config/read') {
+    const config = asRecord(record?.config)
+    if (config) {
+      const { model, model_provider, model_reasoning_effort, service_tier } = config
+      return { config: { model, model_provider, model_reasoning_effort, service_tier } }
+    }
+  }
+  if (!Array.isArray(record?.data)) return result
+  if (method === 'thread/list') return { data: sidebarEntries(record.data), nextCursor: record.nextCursor }
+  if (method === 'model/list') {
+    const data = record.data.map(item => {
+      const { id, model, hidden, displayName, isDefault, supportedReasoningEfforts, defaultReasoningEffort,
+        additionalSpeedTiers, serviceTiers } = asRecord(item) ?? {}
+      return { id, model, hidden, displayName, isDefault, defaultReasoningEffort, additionalSpeedTiers, serviceTiers,
+        supportedReasoningEfforts: Array.isArray(supportedReasoningEfforts)
+          ? supportedReasoningEfforts.map(option => ({ reasoningEffort: asRecord(option)?.reasoningEffort })) : [] }
+    })
+    return { data, nextCursor: record.nextCursor }
+  }
+  return result
+}
+
 export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
   const { appServer, extensions, terminalManager, methodCatalog, backendQueueProcessor, control } = getSharedBridgeState()
   const searchIndex = new ExpiringSnapshot(() => buildThreadSearchIndex(appServer), 30_000)
   const invalidateSearch = () => searchIndex.invalidate()
   const unsubscribeSearch = appServer.onNotification(event => {
     if (/^(thread\/|turn\/completed|item\/completed|web\/thread\/desktopUpdated)/u.test(event.method)) invalidateSearch()
+    if (event.method === 'thread/started') sidebarDirectory.invalidate()
   })
   const getThreadSearchIndex = () => searchIndex.get()
   function scopeFor(req: IncomingMessage): string {
@@ -5397,6 +5595,22 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
     await appServer.stopTurn({ threadId, expectedTurnId: readNonEmptyString(body?.expectedTurnId), expectedConnectionId: readNonEmptyString(body?.expectedConnectionId) }, () => control.runtime(threadId))
     control.activity(threadId, 'idle', readNonEmptyString(body?.expectedTurnId))
   }
+
+  const sidebarDirectory = createSidebarDirectory(getCodexHomeDir(), async () => {
+    const [list, roots, titles] = await Promise.all([
+      (async () => {
+        const result = await callRpcWithArchiveRecovery(appServer, 'thread/list', {
+          archived: false, limit: 50, sortKey: 'updated_at', modelProviders: [], cursor: null,
+        })
+        return mergeImportedThreadsIntoThreadListResult(await includeForkedThreads(getCodexHomeDir(), appServer, result))
+      })(),
+      readWorkspaceRootsState(appServer),
+      readMergedThreadTitleCache(),
+    ])
+    const page = asRecord(list)
+    if (!Array.isArray(page?.data)) throw new Error('Invalid sidebar thread list')
+    return { threads: sidebarEntries(page.data), nextCursor: readNonEmptyString(page.nextCursor) || null, roots, titles }
+  })
 
   const middleware = async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
     const requestStartNs = process.hrtime.bigint()
@@ -5422,6 +5636,9 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
         ? /^(?:thread\/(?:start|fork|name\/set|archive|unarchive|rollback)|turn\/start)$/u.test(rpcMethod || '')
         : ['/codex-api/project-import', '/codex-api/thread-titles'].includes(requestPath) && !['GET', 'HEAD'].includes(requestMethod)
       if (changesSearch && res.statusCode < 400) invalidateSearch()
+      if (res.statusCode < 400 && (changesSearch || (requestMethod === 'PUT' && requestPath === '/codex-api/workspace-roots-state')
+        || (requestMethod === 'POST' && requestPath === '/codex-api/local-project')
+        || /^(?:thread\/(?:delete|project\/set)|project\/)/u.test(rpcMethod || ''))) sidebarDirectory.invalidate()
       if (rpcMethod === 'skills/config/write' && res.statusCode < 400) invalidateInstalledSkillsCache(appServer)
     })
     const originalWrite = res.write.bind(res)
@@ -5476,7 +5693,10 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
       }
 
       if (req.method === 'GET' && url.pathname === '/codex-api/extensions') {
-        const result = await extensions.read(url.searchParams.get('cwd') || undefined)
+        const result = await extensions.read(
+          url.searchParams.get('cwd') || undefined,
+          url.searchParams.get('refresh') === '1',
+        )
         res.setHeader('Content-Type', 'application/json; charset=utf-8')
         const json = JSON.stringify(result)
         const etag = '"' + createHash('sha256').update(json).digest('hex') + '"'
@@ -5489,7 +5709,9 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
 
       if (req.method === 'GET' && url.pathname === '/codex-api/health') { setJson(res, 200, { ok: true }); return }
 
-      if (await handleSkillsRoutes(req, res, url, { appServer, readJsonBody })) {
+      if (await handleSkillsRoutes(req, res, url, {
+        appServer, readJsonBody, onInstalledSkillsChanged: () => extensions.invalidate(),
+      })) {
         return
       }
 
@@ -5691,6 +5913,7 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
           return
         }
         body.params = remoteAccountReadParams(body.method, body.params)
+        if (body.method === 'plugin/list') body.params = localPluginListParams(asRecord(body.params))
 
 	        if (body.method === 'generate-thread-title') {
 	          setJson(res, 200, { result: { title: '' } })
@@ -5702,6 +5925,22 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
 	          return
 	        }
 
+        const view = asRecord(payload)?.conversationView
+        const conversationView = body.method === 'thread/read' && (view === true || view === 'paged')
+        const knownRevision = asRecord(payload)?.historyRevision
+        const stamp = view === 'paged' && conversationView && asRecord(body.params)?.includeTurns === true
+          && typeof knownRevision === 'string'
+          ? await readHistoryCacheStamp(appServer, rpcThreadId, '', THREAD_RESPONSE_TURN_LIMIT)
+          : undefined
+        if (stamp && stamp.revision === knownRevision && stamp.current()) {
+          res.setHeader('Cache-Control', 'no-store')
+          res.setHeader('Server-Timing', 'history-cache-validated')
+          setJson(res, 200, { result: { historyNotModified: true, historyRevision: stamp.revision }, control: rpcControlSnapshot() })
+          return
+        }
+        const indexed = conversationView && asRecord(body.params)?.includeTurns === true
+          ? await readProjectedThreadResult(appServer, getCodexHomeDir(), rpcThreadId, '', THREAD_RESPONSE_TURN_LIMIT, stamp?.metadata)
+          : null
         let rpcResult: unknown
         try {
           const params = asRecord(body.params)
@@ -5727,14 +5966,16 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
                 if (!local) throw new Error('项目不存在，请刷新项目列表。')
                 params.projectId = await resolveNativeProject(appServer, local)
               }
-              let result = await callRpcWithArchiveRecovery(appServer, method, body.params ?? null)
+              let result = indexed?.result ?? await callRpcWithArchiveRecovery(appServer, method, body.params ?? null)
               if (method === 'turn/steer' && asRecord(result)?.turnId !== params?.expectedTurnId) {
                 throw new ControlError('delivery_uncertain', '补充结果未能确认属于原轮次。请核对最新历史，不会自动重发。')
               }
               if (method === 'thread/list' && !params?.cursor && !params?.archived && !(Array.isArray(params?.modelProviders) && params.modelProviders.length) && Object.keys(params ?? {}).every(key => ['cursor', 'archived', 'limit', 'sortKey', 'modelProviders'].includes(key))) {
                 result = await includeForkedThreads(getCodexHomeDir(), appServer, result)
               }
-              if (method === 'skills/config/write') extensions.invalidate()
+              if (['skills/config/write', 'plugin/install', 'plugin/uninstall', 'config/batchWrite', 'config/value/write'].includes(method)) {
+                extensions.invalidate()
+              }
               const thread = asRecord(asRecord(result)?.thread)
               const turn = asRecord(asRecord(result)?.turn)
               if (threadId && ['turn/start', 'thread/resume'].includes(method)) control.connection(threadId, appServer.connectionId(threadId))
@@ -5744,6 +5985,18 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
               if (method === 'thread/fork' && thread?.id && typeof thread.id === 'string') {
                 await rememberForkedThread(getCodexHomeDir(), thread.id)
                 await control.claim(thread.id, clientFor(req), control.epoch, 0, false); control.activity(thread.id, 'idle')
+                if (readNonEmptyString(params?.lastTurnId)) {
+                  try {
+                    const webForkTitle = await nameForkedThread(
+                      getCodexHomeDir(), appServer, threadId, thread.id, readThreadArchiveFallbackName(result),
+                      async () => (await readMergedThreadTitleCache()).titles,
+                    )
+                    result = { ...asRecord(result), thread: { ...thread, name: webForkTitle }, webForkTitle }
+                  } catch {
+                    // The fork already exists. Return its history so the client can still open it.
+                    console.warn('[codex-rpc] Could not save the numbered fork name')
+                  }
+                }
               }
               if (threadId && (method === 'thread/archive' || method === 'thread/delete')) await forgetForkedThread(getCodexHomeDir(), threadId)
               return result
@@ -5805,9 +6058,11 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
         const listMergedResult = body.method === 'thread/list'
           ? mergeImportedThreadsIntoThreadListResult(errorMergedResult)
           : errorMergedResult
-        const sanitizedResult = await sanitizeThreadTurnsInlinePayloads(body.method, listMergedResult)
+        const projected = asRecord(payload)?.compact === true ? compactRpcResult(body.method, listMergedResult) : listMergedResult
+        const sanitizedResult = await sanitizeThreadTurnsInlinePayloads(body.method,
+          conversationView ? omitMcpOutputFromConversation(projected) : projected)
         const result = THREAD_METHODS_WITH_TURNS.has(body.method)
-          ? await mergeSessionSkillInputsIntoThreadResult(sanitizedResult)
+          ? await mergeSessionSkillInputsIntoThreadResult(sanitizedResult, indexed?.page)
           : sanitizedResult
 
 	        if (THREAD_METHODS_WITH_THREAD_SNAPSHOT.has(body.method)) {
@@ -5819,7 +6074,53 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
           }
         }
 
-        setJson(res, 200, { result, control: rpcControlSnapshot() })
+        if (conversationView) {
+          res.setHeader('Cache-Control', 'no-store')
+          res.setHeader('Server-Timing', indexed ? 'history-index' : 'history-app-server')
+        }
+        const displayResult = conversationView && view === 'paged'
+          ? limitInitialConversationBytes(deferLargeCommandDetails(result))
+          : result
+        const resultPath = asRecord(asRecord(displayResult)?.thread)?.path
+        setJson(res, 200, {
+          result: stamp && resultPath === stamp.path && stamp.current()
+            ? { ...asRecord(displayResult), historyRevision: stamp.revision }
+            : displayResult,
+          control: rpcControlSnapshot(),
+        })
+        return
+      }
+
+      if (req.method === 'GET' && url.pathname === '/codex-api/thread-text-preview') {
+        res.setHeader('Cache-Control', 'no-store')
+        setJson(res, 200, { messages: readThreadTextPreview(getCodexHomeDir(), url.searchParams.get('threadId') ?? '') })
+        return
+      }
+
+      if (req.method === 'GET' && url.pathname === '/codex-api/thread-command-detail') {
+        res.setHeader('Cache-Control', 'no-store')
+        const threadId = url.searchParams.get('threadId') ?? ''
+        const turnId = url.searchParams.get('turnId') ?? ''
+        const itemId = url.searchParams.get('itemId') ?? ''
+        if (!threadId || !turnId || !itemId) {
+          setJson(res, 400, { error: 'Missing command identity' })
+          return
+        }
+        let item = asRecord(readIndexedCommand(getCodexHomeDir(), threadId, turnId, itemId))
+        if (!item) {
+          const history = asRecord(await appServer.readThreadForTurnPage(threadId))
+          const thread = asRecord(history?.thread)
+          const turn = Array.isArray(thread?.turns) ? asRecord(thread.turns.find(row => asRecord(row)?.id === turnId)) : null
+          item = Array.isArray(turn?.items) ? asRecord(turn.items.find(row => asRecord(row)?.id === itemId)) : null
+        }
+        if (item?.type !== 'commandExecution') {
+          setJson(res, 404, { error: 'Command not found' })
+          return
+        }
+        setJson(res, 200, {
+          command: typeof item.command === 'string' ? item.command : '',
+          output: typeof item.aggregatedOutput === 'string' ? item.aggregatedOutput : '',
+        })
         return
       }
 
@@ -5834,7 +6135,21 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
             return
           }
 
-          const threadReadResult = mergeStreamTurnErrorsIntoThreadResult(appServer, await appServer.readThreadForTurnPage(threadId))
+          const conversationView = url.searchParams.get('view') === 'conversation'
+          const knownRevision = url.searchParams.get('historyRevision')
+          const stamp = conversationView && knownRevision !== null
+            ? await readHistoryCacheStamp(appServer, threadId, beforeTurnId, limit)
+            : undefined
+          if (stamp && stamp.revision === knownRevision && stamp.current()) {
+            res.setHeader('Cache-Control', 'no-store')
+            res.setHeader('Server-Timing', 'history-cache-validated')
+            setJson(res, 200, { historyNotModified: true, historyRevision: stamp.revision })
+            return
+          }
+          const indexed = conversationView
+            ? await readProjectedThreadResult(appServer, getCodexHomeDir(), threadId, beforeTurnId, limit, stamp?.metadata)
+            : null
+          const threadReadResult = mergeStreamTurnErrorsIntoThreadResult(appServer, indexed?.result ?? await appServer.readThreadForTurnPage(threadId))
           const record = asRecord(threadReadResult)
           const thread = asRecord(record?.thread)
           if (!record || !thread) {
@@ -5843,7 +6158,7 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
           }
 
           const turns = Array.isArray(thread.turns) ? thread.turns : []
-          const beforeIndex = beforeTurnId
+          const beforeIndex = beforeTurnId && !indexed
             ? turns.findIndex((turn) => asRecord(turn)?.id === beforeTurnId)
             : turns.length
           if (beforeTurnId && beforeIndex < 0) {
@@ -5871,13 +6186,18 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
               turns: pageTurns,
             },
           }
-          const sanitized = await sanitizeThreadTurnsInlinePayloads('thread/read', pagedResult)
-          const result = await mergeSessionSkillInputsIntoThreadResult(sanitized)
+          const sanitized = await sanitizeThreadTurnsInlinePayloads('thread/read',
+            conversationView ? omitMcpOutputFromConversation(pagedResult) : pagedResult)
+          const result = await mergeSessionSkillInputsIntoThreadResult(sanitized, indexed?.page)
+          const absoluteStart = indexed?.page.startTurnIndex ?? startIndex
 
+          res.setHeader('Cache-Control', 'no-store')
+          res.setHeader('Server-Timing', indexed ? 'history-index' : 'history-app-server')
           setJson(res, 200, {
-            result,
-            startTurnIndex: startIndex,
-            hasMoreOlder: startIndex > 0,
+            result: conversationView ? deferLargeCommandDetails(result) : result,
+            startTurnIndex: absoluteStart,
+            hasMoreOlder: absoluteStart > 0,
+            historyRevision: stamp && thread.path === stamp.path && stamp.current() ? stamp.revision : undefined,
           })
         } catch (error) {
           setJson(res, error instanceof HttpError ? error.statusCode : 500, { error: getErrorMessage(error, 'Failed to load earlier thread messages') })
@@ -7464,5 +7784,22 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
     }
   }
 
+  middleware.sidebarDirectory = sidebarDirectory
+  middleware.workspaceRead = createWorkspaceRead({
+    threads: async (cursor) => {
+      const result = await appServer.rpc('thread/list', { cursor, limit: 40, sortKey: 'updated_at' })
+      return cursor ? result : includeForkedThreads(getCodexHomeDir(), appServer, result)
+    },
+    projects: async () => {
+      const state = await readWorkspaceRootsState()
+      const projects = state.localProjects?.map(project => ({
+        id: project.id, name: project.name, cwd: project.rootPaths[0] ?? '', roots: project.rootPaths,
+      })) ?? state.order.map(cwd => ({ id: '', name: state.labels[cwd] || basename(cwd), cwd }))
+      return { projects, membership: state.threadProjectAssignments, projectless: state.projectlessThreadIds }
+    },
+    thread: (threadId, includeTurns) => appServer.rpc('thread/read', { threadId, includeTurns }),
+    turns: (threadId, cursor, limit) => appServer.rpc('thread/turns/list', { threadId, cursor, limit, itemsView: 'full' }),
+    subscribe: middleware.subscribeNotifications,
+  }, createWorkspaceIndex(join(getCodexHomeDir(), 'webui-v2-workspace.sqlite')))
   return middleware
 }

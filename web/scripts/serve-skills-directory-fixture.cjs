@@ -51,7 +51,7 @@ const skillsRpc = { rpc: async () => {
    events.push({ method: req.method, path: url.pathname });
    const readJsonBody = async () => { let body = ''; for await (const chunk of req) body += chunk; return JSON.parse(body || '{}'); };
    if (await handler(req, res, url, { appServer: skillsRpc, readJsonBody, translateSkillText })) return;
-   if (url.pathname === '/codex-api/meta/methods') return writeJson(res, { data: ['plugin/list','plugin/read','plugin/install','plugin/uninstall','app/list','mcpServerStatus/list','skills/config/write'] });
+   if (url.pathname === '/codex-api/meta/methods') return writeJson(res, { data: ['plugin/installed','plugin/read','plugin/install','plugin/uninstall','app/list','mcpServerStatus/list','skills/config/write'] });
    if (url.pathname === '/codex-api/extensions') return writeJson(res, { plugins: { marketplaces: [{ name: 'local', plugins: [
     { id: 'installed@local', name: 'installed', installed: true, enabled: true, interface: { displayName: '已安装插件' } },
     { id: 'disabled@local', name: 'disabled', installed: true, enabled: false, interface: { displayName: '已停用插件' } },

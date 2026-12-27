@@ -17,6 +17,7 @@ type SkillRouteContext = {
   appServer: AppServerLike
   readJsonBody: ReadJsonBody
   translateSkillText?: typeof translateSkillText
+  onInstalledSkillsChanged?: () => void
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -710,6 +711,7 @@ export async function handleSkillsRoutes(
       }
       await runCommand('npx', ['--yes', 'skills', 'add', installSource, '--yes', '--global'], { timeoutMs: 120_000 })
       invalidateInstalledSkillsCache(appServer)
+      context.onInstalledSkillsChanged?.()
       try { await withTimeout(appServer.rpc('skills/list', { forceReload: true }), 10_000, 'skills/list reload') } catch {}
       const installedMap = await collectInstalledSkillsMap(appServer)
       const installed = installedMap.get(name || installSource.slice(installSource.lastIndexOf('@') + 1))
@@ -748,6 +750,7 @@ export async function handleSkillsRoutes(
       if (!allowed) { setJson(res, 403, { error: 'Skill path leaves its personal install directory.' }); return true }
       await rm(target, { recursive: true, force: true })
       invalidateInstalledSkillsCache(appServer)
+      context.onInstalledSkillsChanged?.()
       try { await withTimeout(appServer.rpc('skills/list', { forceReload: true }), 10_000, 'skills/list reload') } catch {}
       setJson(res, 200, { ok: true, deletedPath: target })
     } catch (error) {

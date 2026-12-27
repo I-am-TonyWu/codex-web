@@ -424,6 +424,7 @@ function toUiMessages(item: ThreadItem): UiMessage[] {
         role: 'assistant',
         text: item.text,
         messageType: item.type,
+        phase: item.phase ?? undefined,
       },
     ]
   }
@@ -517,7 +518,10 @@ function toUiMessages(item: ThreadItem): UiMessage[] {
         role: 'system' as const,
         text: cmd,
         messageType: 'commandExecution',
-        commandExecution: { command: cmd, cwd, status, aggregatedOutput, exitCode },
+        commandExecution: {
+          command: cmd, cwd, status, aggregatedOutput, exitCode,
+          ...(raw.detailsDeferred === true ? { detailsDeferred: true, commandTrimmed: raw.commandTrimmed === true } : {}),
+        },
       },
     ]
   }
@@ -661,10 +665,34 @@ export function normalizeThreadMessagesV2(payload: ThreadReadResponse, baseTurnI
     const turn = turns[turnOffset]
     const rawTurnId = typeof turn?.id === 'string' ? turn.id.trim() : ''
     const turnId = rawTurnId.length > 0 ? rawTurnId : undefined
+    const turnDurationMs = typeof turn.durationMs === 'number' ? turn.durationMs
+      : typeof turn.startedAt === 'number' && typeof turn.completedAt === 'number'
+        ? Math.max(0, (turn.completedAt - turn.startedAt) * 1000) : undefined
     const items = Array.isArray(turn.items) ? turn.items : []
+    const firstUser = items.find(item => item.type === 'userMessage')
+    const finalReply = turn.status === 'completed'
+      ? items.reduce<Extract<ThreadItem, { type: 'agentMessage' }> | undefined>((last, item) => {
+        if (item.type !== 'agentMessage' || item.phase === 'commentary') return last
+        return item.phase === 'final_answer' || last?.phase !== 'final_answer' ? item : last
+      }, undefined)
+      : undefined
     for (const item of items) {
+      if (item.type === 'reasoning' && turn.status === 'completed') {
+        const text = Array.isArray(item.summary) ? item.summary.filter(part => typeof part === 'string').join('\n\n').trim() : ''
+        if (text) messages.push({ id: item.id, role: 'system', text, messageType: 'reasoning', turnId, turnIndex, turnStatus: turn.status, turnDurationMs })
+        continue
+      }
       for (const msg of toUiMessages(item)) {
-        messages.push({ ...msg, turnId, turnIndex, turnStatus: turn.status })
+        const timing = item as ThreadItem & { startedAtMs?: number | null; completedAtMs?: number | null }
+        const timestampMs = msg.role === 'user'
+          ? timing.startedAtMs ?? timing.completedAtMs ?? (item === firstUser && turn.startedAt ? turn.startedAt * 1000 : undefined)
+          : msg.role === 'assistant'
+            ? timing.completedAtMs ?? timing.startedAtMs ?? (item === finalReply && turn.completedAt ? turn.completedAt * 1000 : undefined)
+            : undefined
+        messages.push({
+          ...msg, turnId, turnIndex, turnStatus: turn.status, turnDurationMs,
+          ...(typeof timestampMs === 'number' && timestampMs > 0 && timestampMs <= 8.64e15 ? { timestampMs } : {}),
+        })
       }
     }
     const errorText = readTurnErrorText(turn)

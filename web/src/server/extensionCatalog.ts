@@ -1,13 +1,12 @@
 type Rpc = { rpc(method: string, params: unknown): Promise<unknown> }
-type Snapshot = { plugins: unknown; skills: unknown; syncing: boolean; syncError: string }
+type Snapshot = { plugins: unknown; skills: unknown }
+type Entry = { loadedAt: number | null; pending: Promise<Snapshot> }
 
-// One remote refresh per service, never one per browser/tab. Keep local reads
-// usable while the remote marketplace is slow or temporarily unavailable.
+const INSTALLED_TTL_MS = 60_000
+const MIN_REFRESH_INTERVAL_MS = 5_000
+
 export class ExtensionCatalog {
-  private remote: Promise<void> | null = null
-  private nextRemoteAt = 0
-  private syncError = ''
-  private snapshots = new Map<string, { expires: number; pending: Promise<Snapshot> }>()
+  private snapshots = new Map<string, Entry>()
 
   constructor(private server: Rpc) {}
 
@@ -15,30 +14,40 @@ export class ExtensionCatalog {
     this.snapshots.clear()
   }
 
-  async read(cwd?: string): Promise<Snapshot> {
-    if (!this.remote && Date.now() >= this.nextRemoteAt) {
-      this.nextRemoteAt = Date.now() + 90_000
-      this.remote = this.server.rpc('plugin/list', { forceRefetch: true })
-        .then(() => { this.syncError = ''; this.snapshots.clear() })
-        .catch(() => { this.syncError = '插件云端同步暂未完成，当前显示本机已安装内容。' })
-        .finally(() => { this.remote = null })
-    }
+  read(cwd?: string, refresh = false): Promise<Snapshot> {
     const key = cwd || ''
-    let entry = this.snapshots.get(key)
-    if (!entry || entry.expires <= Date.now()) {
-      const params = cwd ? { cwds: [cwd] } : {}
-      const pending = Promise.all([
+    const cached = this.snapshots.get(key)
+    const maxAge = refresh ? MIN_REFRESH_INTERVAL_MS : INSTALLED_TTL_MS
+    if (cached && (cached.loadedAt === null || Date.now() - cached.loadedAt < maxAge)) {
+      return cached.pending
+    }
+
+    // plugin/list can download the entire marketplace. The composer and the
+    // installed directory only need plugin/installed and local skills.
+    const params = cwd ? { cwds: [cwd] } : {}
+    const entry: Entry = {
+      loadedAt: null,
+      pending: Promise.all([
         this.server.rpc('plugin/installed', params),
         this.server.rpc('skills/list', { ...params, forceReload: true }),
-      ]).then(([plugins, skills]) => ({ plugins, skills, syncing: false, syncError: '' }))
-      entry = { expires: Number.POSITIVE_INFINITY, pending }
-      if (this.snapshots.size >= 8) this.snapshots.delete(this.snapshots.keys().next().value!)
-      this.snapshots.set(key, entry)
-      pending.then(() => {
-        const current = this.snapshots.get(key)
-        if (current?.pending === pending) current.expires = Date.now() + 5_000
-      }, () => { if (this.snapshots.get(key)?.pending === pending) this.snapshots.delete(key) })
+      ]).then(([plugins, skills]) => {
+        entry.loadedAt = Date.now()
+        return { plugins, skills }
+      }).catch(error => {
+        if (this.snapshots.get(key) === entry) this.snapshots.delete(key)
+        throw error
+      }),
     }
-    return { ...await entry.pending, syncing: this.remote !== null, syncError: this.syncError }
+
+    this.snapshots.delete(key)
+    if (this.snapshots.size >= 8) this.snapshots.delete(this.snapshots.keys().next().value!)
+    this.snapshots.set(key, entry)
+    return entry.pending
   }
+}
+
+export function localPluginListParams(params: Record<string, unknown> | null): Record<string, unknown> {
+  // Old clients still have the generic RPC route. Keep it local even when an
+  // already open tab sends the former forced global refresh.
+  return { ...params, marketplaceKinds: ['local'], forceRefetch: false }
 }

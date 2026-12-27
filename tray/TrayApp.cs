@@ -90,6 +90,7 @@ namespace CodexWebTray {
         readonly System.Windows.Forms.Timer timer;
         readonly Runtime runtime = new Runtime();
         readonly Monitor monitor;
+        readonly VersionWatch watch = new VersionWatch(Paths.Root);
         readonly OpenCodeService openCode = new OpenCodeService();
         readonly object gate = new object();
         readonly Icon[] icons = new Icon[16];
@@ -145,6 +146,7 @@ namespace CodexWebTray {
                     if (closing) return;
                     if (Interlocked.Exchange(ref restartRequested, 0) == 1) { runtime.Stop(); monitor.Retry(); }
                     monitor.Tick(DateTime.UtcNow);
+                    watch.Poll(runtime, monitor, () => closing || !monitor.Enabled || Volatile.Read(ref restartRequested)!=0);
                     if (!openCodeWorking) openCode.Refresh();
                     if (lastState != monitor.State || lastDetail != monitor.Detail) {
                         Paths.Log(monitor.State + ": " + monitor.Detail); lastState = monitor.State; lastDetail = monitor.Detail;
@@ -154,6 +156,7 @@ namespace CodexWebTray {
                         desktopRunning = monitor.Desktop, servicePid = runtime.ServicePid, url = Paths.Url,
                         openCode = new { state = openCode.State.ToString(), detail = openCode.Detail, url = OpenCodeService.Url, working = openCodeWorking },
                         tooltip = Tooltip(),
+                        versionWatch = watch.Status, versionCheckedUtc = watch.Checked.ToString("o"), versionPollSeconds = 120,
                         pollSeconds = 3, autoStart = Startup.Enabled, trayVisible = tray.Visible,
                         dataRoot = Paths.Root,
                         hasCloudflareTokenRegistry = Secrets.HasStoredToken, executable = Application.ExecutablePath, version = Program.Version, userSid = WindowsIdentity.GetCurrent().User.Value, hasCloudflareTokenFile = File.Exists(Path.Combine(Secrets.DirectoryPath, "cloudflare-token.dat")),
@@ -371,7 +374,7 @@ namespace CodexWebTray {
     }
 
     internal static class Program {
-        internal const string Version = "1.8.0";
+        internal const string Version = "2.4.0";
         internal static readonly string PipeName = "CodexWebTray-" + WindowsIdentity.GetCurrent().User.Value + "-" + Process.GetCurrentProcess().SessionId;
         internal static string Send(string command) {
             using (var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.Asynchronous)) {
@@ -386,6 +389,8 @@ namespace CodexWebTray {
         }
         [STAThread] static int Main(string[] args) {
             Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
+            if (Array.IndexOf(args, "--preview") >= 0 || Path.GetFileNameWithoutExtension(Application.ExecutablePath).EndsWith("-preview", StringComparison.OrdinalIgnoreCase))
+                return Preview.Run(Array.IndexOf(args, "--no-open") < 0, Array.IndexOf(args, "--check-preview") >= 0);
             try {
                 if (args.Length >= 2 && args[0] == "--command") {
                     string response = Send(args[1]);

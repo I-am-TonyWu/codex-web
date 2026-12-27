@@ -12,6 +12,61 @@
     <link rel="icon" type="image/png" sizes="192x192" href="/icons/pwa-192x192.png" />
     <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
     <title>codex-web</title>
+    <script>
+      (() => {
+        const read = (url, options) => fetch(url, { cache: 'no-store', ...options }).catch(() => null)
+        const initial = { startedAt: performance.now() }
+        let cacheGeneration = ''
+        let sidebarCacheEnabled = false
+        try {
+          if (window.crypto?.subtle) cacheGeneration = localStorage.getItem('codex-web-local.cache-history.v1') || ''
+          sidebarCacheEnabled = Boolean(cacheGeneration && window.indexedDB)
+        } catch {}
+        if (cacheGeneration) initial.historyCache = read('/api/v2/history-cache/access', { signal: AbortSignal.timeout(2500) })
+        const cachedRevision = async id => {
+          try {
+            const input = new TextEncoder().encode(JSON.stringify([cacheGeneration, id]))
+            const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', input))
+            const hint = Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('')
+            const hints = JSON.parse(localStorage.getItem('codex-web-local.history-revisions.v1') || '[]')
+            return hints.find(row => row[0] === hint)?.[1] || ''
+          } catch { return '' }
+        }
+        const threadId = (/^#\/thread\/([\w-]{1,160})(?:[/?]|$)/.exec(location.hash) ||
+          /^\/t\/([\w-]{1,160})\/?$/.exec(location.pathname))?.[1]
+        if (threadId) {
+          initial.historyThreadId = threadId
+          const history = revision => read('/codex-api/rpc', {
+            method: 'POST',
+            priority: 'high',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              method: 'thread/read', params: { threadId, includeTurns: true },
+              conversationView: 'paged', historyRevision: revision,
+            }),
+          })
+          initial.history = cacheGeneration ? cachedRevision(threadId).then(history) : history()
+          const preload = (href, rel, as) => {
+            const link = document.createElement('link')
+            link.rel = rel
+            if (as) link.as = as
+            else link.crossOrigin = ''
+            link.href = href
+            document.head.append(link)
+          }
+          const conversationAssets = { scripts: [], styles: [] } /* conversation-assets */
+          for (const href of conversationAssets.scripts) preload(href, 'modulepreload')
+          for (const href of conversationAssets.styles) preload(href, 'preload', 'style')
+        }
+        if ('%DEV%' !== 'true') {
+          // A revision hint cannot prove that its encrypted snapshot is still readable.
+          if (!sidebarCacheEnabled) initial.sidebar = read('/api/v2/sidebar')
+          window.codexSidebarDirectory = true
+        }
+        window.codexInitialReads = initial
+        window.setTimeout(() => { window.codexInitialReads = undefined }, 10_000)
+      })()
+    </script>
   </head>
   <body class="bg-slate-950">
     <div id="app"></div>

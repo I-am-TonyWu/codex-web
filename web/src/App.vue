@@ -224,6 +224,16 @@
                 <span class="sidebar-settings-label">{{ t('Chat width') }}</span>
                 <span class="sidebar-settings-value">{{ chatWidthLabel }}</span>
               </button>
+              <button v-if="supportsHistoryCache" class="sidebar-settings-row" type="button" role="switch"
+                :aria-checked="cacheHistoryOnDevice" :disabled="isUpdatingHistoryCache" @click="toggleHistoryCache">
+                <span class="sidebar-settings-label">{{ t('Cache history on this device') }}</span>
+                <span class="sidebar-settings-toggle" :class="{ 'is-on': cacheHistoryOnDevice }" />
+              </button>
+              <button v-if="cacheHistoryOnDevice" class="sidebar-settings-row" type="button"
+                :disabled="isUpdatingHistoryCache" @click="clearDeviceHistory">
+                <span class="sidebar-settings-label">{{ t('Clear history cache') }}</span>
+              </button>
+              <p v-if="historyCacheStatus" class="sidebar-settings-quota-empty" role="status">{{ historyCacheStatus }}</p>
               <button class="sidebar-settings-row" type="button" :title="SETTINGS_HELP.dictationClickToToggle" @click="toggleDictationClickToToggle">
                 <span class="sidebar-settings-label">{{ t('Click to toggle dictation') }}</span>
                 <span class="sidebar-settings-toggle" :class="{ 'is-on': dictationClickToToggle }" />
@@ -318,7 +328,7 @@
               :cwd="directoryCwd"
               :thread-id="routeThreadId"
               :try-in-flight-key="directoryTryInFlightKey"
-              @skills-changed="onSkillsChanged"
+              @extensions-changed="onExtensionsChanged"
               @try-item="onTryDirectoryItem"
             />
           </template>
@@ -677,7 +687,7 @@
                   :skills="installedSkills"
               :plugins="installedPlugins"
               :extension-status="extensionStatus"
-              @refresh-extensions="onSkillsChanged"
+              @refresh-extensions="refreshSkills()"
                   :thread-token-usage="selectedThreadTokenUsage"
                   :codex-quota="codexQuota"
                   :is-turn-in-progress="false"
@@ -689,7 +699,7 @@
                   @update:selected-collaboration-mode="onSelectCollaborationMode"
                   @update:selected-model="onSelectModel"
                   @update:selected-reasoning-effort="onSelectReasoningEffort"
-                  @update:selected-speed-mode="onSelectSpeedMode" />
+                  @refresh-models="refreshModelPreferences({ reuse: true })" @update:selected-speed-mode="onSelectSpeedMode" />
               </div>
             </div>
           </template>
@@ -708,6 +718,7 @@
               <template v-else>
                 <div class="content-thread">
                   <ThreadConversation ref="threadConversationRef" :messages="filteredMessages" :is-loading="isLoadingMessages"
+                    :cached-history="historyCachePreview?.threadId === selectedThreadId ? historyCachePreview.messages : undefined"
                     :active-thread-id="composerThreadContextId" :cwd="composerCwd"
                     :live-overlay="liveOverlay"
                     :is-running="isSelectedThreadInProgress"
@@ -796,7 +807,7 @@
                     :skills="installedSkills"
               :plugins="installedPlugins"
               :extension-status="extensionStatus"
-              @refresh-extensions="onSkillsChanged"
+              @refresh-extensions="refreshSkills()"
                     :thread-token-usage="selectedThreadTokenUsage"
                     :codex-quota="codexQuota"
                     :is-turn-in-progress="isSelectedThreadInProgress"
@@ -810,7 +821,7 @@
                     @update:selected-collaboration-mode="onSelectCollaborationMode"
                     @submit="onSubmitThreadMessage" @update:selected-model="onSelectModel"
                     @update:selected-reasoning-effort="onSelectReasoningEffort"
-                    @update:selected-speed-mode="onSelectSpeedMode"
+                    @refresh-models="refreshModelPreferences({ reuse: true })" @update:selected-speed-mode="onSelectSpeedMode"
                     @edit-goal="openGoalEditor"
                     @interrupt="onInterruptTurn" />
                 </div>
@@ -927,19 +938,52 @@ import type { ComposerDraftPayload, ThreadComposerExposed } from './components/c
 import type { GitCommitFileChange, GitCommitOption, LocalDirectoryEntry, ThreadGoal, ThreadGoalStatus, ThreadTerminalQuickCommand, WorktreeBranchOption } from './api/codexGateway'
 import { getPathLeafName, getPathParent, isProjectlessChatPath, normalizePathForUi } from './pathUtils.js'
 import { copyTextToClipboard } from './utils/clipboard'
+import { clearHistoryCache, historyCacheEnabled, historyCacheSupported, setHistoryCacheEnabled } from './api/historyCache'
 
 const ThreadPendingRequestPanel = defineAsyncComponent(() => import('./components/content/ThreadPendingRequestPanel.vue'))
 const HeaderGitBranchDropdown = defineAsyncComponent(() => import('./components/content/HeaderGitBranchDropdown.vue'))
 const ComposerRuntimeDropdown = defineAsyncComponent(() => import('./components/content/ComposerRuntimeDropdown.vue'))
-const ThreadConversation = defineAsyncComponent(() => import('./components/content/ThreadConversation.vue'))
+const loadConversationView = () => import('./components/content/ThreadConversation.vue')
+const ThreadConversation = defineAsyncComponent(loadConversationView)
 const ThreadTerminalPanel = defineAsyncComponent(() => import('./components/content/ThreadTerminalPanel.vue'))
 const ReviewPane = defineAsyncComponent(() => import('./components/content/ReviewPane.vue'))
 const DirectoryHub = defineAsyncComponent(() => import('./components/content/DirectoryHub.vue'))
 const AutomationsPanel = defineAsyncComponent(() => import('./components/content/AutomationsPanel.vue'))
 const { t, uiLanguage, uiLanguageOptions, setUiLanguage } = useUiLanguage()
+const supportsHistoryCache = historyCacheSupported()
+const cacheHistoryOnDevice = ref(historyCacheEnabled())
+const isUpdatingHistoryCache = ref(false)
+const historyCacheStatus = ref('')
+
+async function toggleHistoryCache() {
+  isUpdatingHistoryCache.value = true
+  historyCacheStatus.value = ''
+  try {
+    await setHistoryCacheEnabled(!historyCacheEnabled())
+    if (historyCacheEnabled() && route.name === 'thread' && selectedThreadId.value) {
+      void loadCurrentHistory(selectedThreadId.value, { silent: true, force: true }).catch(() => {})
+    }
+  } catch {
+    historyCacheStatus.value = t('History cache is unavailable')
+  } finally {
+    cacheHistoryOnDevice.value = historyCacheEnabled()
+    isUpdatingHistoryCache.value = false
+  }
+}
+
+async function clearDeviceHistory() {
+  isUpdatingHistoryCache.value = true
+  try {
+    await clearHistoryCache()
+    historyCacheStatus.value = t('History cache cleared')
+  } catch {
+    historyCacheStatus.value = t('History cache could not be cleared')
+  } finally {
+    isUpdatingHistoryCache.value = false
+  }
+}
 const { fontScale, canDecreaseFont, canIncreaseFont, decreaseFont, increaseFont, resetFont } = useUiFontSize()
 const openThreadMenuId = ref('')
-
 const SIDEBAR_COLLAPSED_STORAGE_KEY = 'codex-web-local.sidebar-collapsed.v1'
 const TERMINAL_QUICK_COMMAND_STORAGE_KEY = 'codex-web-local.terminal-quick-commands.v1'
 const TOGGLE_TERMINAL_COMMAND_VALUE = '__toggle_terminal__'
@@ -1135,6 +1179,8 @@ const {
   isLoadingThreads,
   isThreadListFullyLoaded,
   isLoadingMessages,
+  historyCachePreview,
+  loadMessages: loadCurrentHistory,
   isLoadingOlderMessages,
   isSendingMessage,
   isInterruptingTurn,
@@ -1169,6 +1215,7 @@ const {
 
   setSelectedReasoningEffort,
   updateSelectedSpeedMode,
+  refreshModelPreferences,
   respondToPendingServerRequest,
   renameProject,
   removeProject,
@@ -1290,6 +1337,9 @@ let threadWorktreeSummaryRequestId = 0
 const defaultNewProjectName = ref('New Project (1)')
 const homeDirectory = ref('')
 const isSettingsOpen = ref(false)
+watch(isSettingsOpen, open => {
+  if (open) cacheHistoryOnDevice.value = historyCacheEnabled()
+})
 const isReviewPaneOpen = ref(false)
 const reviewInitialFilePath = ref('')
 const reviewInitialCommitSha = ref('')
@@ -1446,7 +1496,7 @@ const canShowTerminalToggle = computed(() => (
   )
 ))
 const canShowContentHeaderBranchDropdown = computed(() => (
-  (route.name === 'thread' && selectedThreadId.value.length > 0) ||
+  (route.name === 'thread' && gitRepoStatusByCwd.value[composerCwd.value] === true) ||
   (isHomeRoute.value && isNewThreadCwdGitRepo.value)
 ))
 const isComposerTerminalOpen = computed(() => (
@@ -1463,7 +1513,7 @@ const isTerminalKeyboardLayoutActive = computed(() => (
 ))
 const directoryCwd = computed(() => selectedThread.value?.cwd?.trim() ?? newThreadCwd.value.trim())
 const isSelectedThreadInProgress = computed(() => !isHomeRoute.value && selectedThread.value?.inProgress === true)
-const showThreadContextBadge = computed(() => !isHomeRoute.value && !isSkillsRoute.value && !isAutomationsRoute.value && selectedThreadId.value.trim().length > 0)
+const showThreadContextBadge = computed(() => route.name === 'thread' && selectedThreadId.value.trim().length > 0)
 function formatCompactTokenCount(value: number): string {
   if (!Number.isFinite(value)) return '0'
   return new Intl.NumberFormat('en-US', {
@@ -1840,9 +1890,7 @@ const contentStyle = computed(() => {
     '--virtual-keyboard-inset': `${keyboardInset}px`,
   }
 })
-let extensionPoll: number | undefined
 onMounted(() => {
-  extensionPoll = window.setInterval(() => { if (!document.hidden) void refreshSkills({ force: true }) }, 30_000)
   document.addEventListener('pointerdown', onDocumentPointerDown)
   window.addEventListener('keydown', onWindowKeyDown)
   document.addEventListener('visibilitychange', onDocumentVisibilityChange)
@@ -1857,8 +1905,6 @@ onMounted(() => {
   void initialize()
   void loadHomeDirectory()
   void loadFirstLaunchPluginsCardPreference()
-  void loadWorkspaceRootOptionsState()
-  void refreshDefaultProjectName()
   void refreshThreadTerminalStatus()
   void refreshTerminalQuickCommands()
 })
@@ -1874,7 +1920,6 @@ watch(visibleFeedbackErrors, (values, oldValues) => {
 })
 
 onUnmounted(() => {
-  window.clearInterval(extensionPoll)
   document.removeEventListener('pointerdown', onDocumentPointerDown)
   window.removeEventListener('keydown', onWindowKeyDown)
   document.removeEventListener('visibilitychange', onDocumentVisibilityChange)
@@ -1928,7 +1973,7 @@ watch(isVirtualKeyboardOpen, (open) => {
   isTerminalKeyboardFocusFallbackActive.value = false
 })
 
-function onSkillsChanged(): void {
+function onExtensionsChanged(): void {
   void refreshSkills({ force: true })
 }
 
@@ -2012,6 +2057,8 @@ function onSidebarSearchKeydown(event: KeyboardEvent): void {
 function onSelectThread(threadId: string): void {
   if (!threadId) return
   if (route.name === 'thread' && routeThreadId.value === threadId) return
+  void loadConversationView().catch(() => {})
+  void selectThread(threadId)
   void router.push({ name: 'thread', params: { threadId } })
   if (isMobile.value) setSidebarCollapsed(true)
 }
@@ -2423,8 +2470,8 @@ async function handleServerRequestResponse(payload: UiServerRequestReply): Promi
   }
 }
 
-async function onForkThreadFromMessage(payload: { threadId: string; turnIndex: number }): Promise<void> {
-  const forkedThreadId = await forkThreadFromTurn(payload.threadId, payload.turnIndex)
+async function onForkThreadFromMessage(payload: { threadId: string; turnId: string }): Promise<void> {
+  const forkedThreadId = await forkThreadFromTurn(payload.threadId, payload.turnId)
   if (!forkedThreadId) return
   await router.push({ name: 'thread', params: { threadId: forkedThreadId } })
   if (selectedThreadId.value !== forkedThreadId) {
@@ -2716,9 +2763,10 @@ function onSettingsAreaClick(event: MouseEvent): void {
 
 function onDocumentVisibilityChange(): void {
   if (typeof document === 'undefined') return
-  if (document.visibilityState === 'visible') {
+  if (hasInitialized.value && document.visibilityState === 'visible') {
     void refreshWorkspaceProjects()
     void syncThreadStatus({ force: true })
+    void refreshSkills()
   }
   if (!isMobile.value) return
 
@@ -2732,20 +2780,17 @@ function onDocumentVisibilityChange(): void {
 }
 
 function onWindowPageShow(event: PageTransitionEvent): void {
-  void syncThreadStatus({ force: true })
   if (!event.persisted) return
+  void syncThreadStatus({ force: true })
   void refreshWorkspaceProjects()
   maybeSyncAfterMobileResume()
 }
 
 function onWindowFocus(): void {
+  if (!hasInitialized.value) return
   void refreshWorkspaceProjects()
   void syncThreadStatus({ force: true })
-  void refreshSkills({ force: true })
-  if (route.name === 'home') {
-    void loadWorkspaceRootOptionsState()
-    void refreshDefaultProjectName()
-  }
+  if (!document.hidden) void refreshSkills()
   maybeSyncAfterMobileResume()
 }
 
@@ -3299,6 +3344,7 @@ async function onOpenCreateFolderPanel(): Promise<void> {
     if (existingFolderError.value) return
   }
   if (existingFolderError.value) return
+  await refreshDefaultProjectName()
   createFolderDraft.value = defaultNewProjectName.value
   isCreateFolderOpen.value = true
   void nextTick(() => createFolderInputRef.value?.focus())
@@ -3568,7 +3614,7 @@ function onImplementPlan(payload: { turnId: string }): void {
 
 
 async function copySelectedThreadChat(): Promise<void> {
-  if (isHomeRoute.value || isSkillsRoute.value || isAutomationsRoute.value) return
+  if (route.name !== 'thread') return
   if (!selectedThread.value || filteredMessages.value.length === 0) return
   const markdown = buildThreadMarkdown()
   try {
@@ -3803,7 +3849,7 @@ async function initialize(): Promise<void> {
 
   if (route.name === 'thread' && routeThreadId.value) {
     primeSelectedThread(routeThreadId.value)
-  } else if (route.name === 'home' || route.name === 'skills' || route.name === 'automations') {
+  } else {
     primeSelectedThread('', { persist: false })
   }
 
@@ -3827,7 +3873,7 @@ async function syncThreadSelectionWithRoute(): Promise<void> {
     do {
       hasPendingRouteSync = false
 
-      if (route.name === 'home' || route.name === 'skills' || route.name === 'automations') {
+      if (route.name !== 'thread') {
         if (selectedThreadId.value !== '') {
           await selectThread('')
         }
@@ -3878,7 +3924,7 @@ watch(
 )
 
 watch(
-  () => [selectedThreadId.value, composerCwd.value] as const,
+  [selectedThreadId, isHomeRoute],
   () => {
     clearCommitReviewContext()
     isGoalEditorOpen.value = false
@@ -3901,12 +3947,10 @@ watch(
   async (threadId) => {
     if (!hasInitialized.value) return
     if (isRouteSyncInProgress.value) return
-    if (isHomeRoute.value || isSkillsRoute.value || isAutomationsRoute.value) return
+    if (route.name !== 'thread') return
 
     if (!threadId) {
-      if (route.name !== 'home') {
-        await router.replace({ name: 'home' })
-      }
+      await router.replace({ name: 'home' })
       return
     }
 
@@ -3920,7 +3964,6 @@ watch(
   (options) => {
     if (options.length === 0) {
       newThreadCwd.value = ''
-      void refreshDefaultProjectName()
       return
     }
     const selected = newThreadCwd.value.trim()
@@ -3930,7 +3973,6 @@ watch(
         newThreadCwd.value = ''
       }
     }
-    void refreshDefaultProjectName()
   },
   { immediate: true },
 )
@@ -3939,7 +3981,6 @@ watch(
   () => newThreadCwd.value,
   () => {
     worktreeInitStatus.value = { phase: 'idle', title: '', message: '' }
-    void refreshDefaultProjectName()
   },
 )
 
@@ -4012,9 +4053,9 @@ watch(
 )
 
 watch(
-  () => [route.name, composerCwd.value, isNewThreadCwdGitRepo.value] as const,
-  ([routeName, cwd, isNewThreadGitRepo]) => {
-    const shouldLoadBranches = routeName === 'thread' || (routeName === 'home' && isNewThreadGitRepo)
+  [() => route.name, composerCwd, () => gitRepoStatusByCwd.value[composerCwd.value]],
+  ([routeName, cwd, isGitRepo]) => {
+    const shouldLoadBranches = isGitRepo && (routeName === 'thread' || routeName === 'home')
     if (!shouldLoadBranches) {
       resetThreadBranchState()
       return

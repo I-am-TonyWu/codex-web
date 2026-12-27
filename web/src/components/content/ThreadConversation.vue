@@ -1,6 +1,11 @@
 <template>
   <section v-mermaid class="conversation-root" @mermaid-resize="onPendingImageSettled" @contextmenu.capture="onConversationContextMenu">
-    <p v-if="isLoading" class="conversation-loading">Loading messages...</p>
+    <div v-if="isLoading" class="conversation-loading">
+      <p role="status">{{ t(cachedTranscript.length ? 'Showing saved history while checking for updates…' : 'Loading messages...') }}</p>
+      <div v-if="loadingTranscript.length" ref="loadingTranscriptRef" class="conversation-text-preview">
+        <article v-for="message in loadingTranscript" :key="message.id" :data-role="message.role">{{ message.text }}</article>
+      </div>
+    </div>
 
     <p
       v-else-if="messages.length === 0 && pendingRequests.length === 0 && !liveOverlay"
@@ -20,7 +25,7 @@
           {{ isLoadingMore || isLoadingPersistedAbove ? 'Loading…' : 'Load earlier messages' }}
         </button>
       </li>
-      <template v-for="message in visibleMessages" :key="message.id">
+      <ThreadConversationRows :key="activeThreadId" :messages="visibleMessages" :activity-by-anchor="completedActivity.activityByAnchor" v-slot="{ message }">
       <li
         v-if="!hiddenProcessIds.has(message.id) && !hiddenFileChangeMessageIds.has(message.id)"
         class="conversation-item"
@@ -29,7 +34,8 @@
       >
         <div v-if="processGroups.has(message.id)" class="message-row" data-role="system">
           <div class="message-stack" data-role="system">
-            <ThreadActivityGroup :messages="processGroups.get(message.id)!" @open-image="openImageModal" @resize="onPendingImageSettled" />
+            <ThreadActivityGroup :messages="processGroups.get(message.id)!" :thread-id="activeThreadId"
+              @open-image="openImageModal" @resize="onPendingImageSettled" />
           </div>
         </div>
 
@@ -158,11 +164,9 @@
                   <a
                     class="message-file-link message-file-chip-name"
                     :href="toBrowseUrl(att.path)"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    :title="att.path"
+                    :download="getBasename(att.label || att.path)"
                   >
-                    {{ att.label }}
+                    {{ getBasename(att.label || att.path) }}
                   </a>
                 </span>
               </div>
@@ -219,11 +223,12 @@
                         :class="{ 'cmd-output-visible': isCommandExpanded(cmd) }"
                       >
                         <div class="cmd-output-inner">
-                          <pre
-                            class="cmd-output"
-                            :class="{ 'cmd-output-condensed': isCommandOutputCondensed(cmd) }"
-                            v-text="cmd.commandExecution?.aggregatedOutput || '(no output)'"
-                          ></pre>
+                          <ThreadCommandDetails v-if="isCommandExpanded(cmd)" :message="cmd" :thread-id="activeThreadId"
+                            v-slot="{ command, output, status: detailStatus }">
+                            <pre v-if="cmd.commandExecution?.commandTrimmed" class="cmd-output" v-text="command"></pre>
+                            <pre class="cmd-output" :class="{ 'cmd-output-condensed': isCommandOutputCondensed(cmd) }"
+                              v-text="output || detailStatus || '(no output)'"></pre>
+                          </ThreadCommandDetails>
                         </div>
                       </div>
                     </div>
@@ -277,9 +282,9 @@
                           v-else-if="segment.kind === 'file'"
                           class="message-file-link"
                           :href="toBrowseUrl(segment.path)"
-                          target="_blank"
+                          :download="segment.downloadName || undefined"
+                          :target="segment.downloadName ? undefined : '_blank'"
                           rel="noopener noreferrer"
-                          :title="segment.path"
                         >
                           {{ segment.displayPath }}
                         </a>
@@ -311,9 +316,9 @@
                           v-else-if="segment.kind === 'file'"
                           class="message-file-link"
                           :href="toBrowseUrl(segment.path)"
-                          target="_blank"
+                          :download="segment.downloadName || undefined"
+                          :target="segment.downloadName ? undefined : '_blank'"
                           rel="noopener noreferrer"
-                          :title="segment.path"
                         >
                           {{ segment.displayPath }}
                         </a>
@@ -340,9 +345,9 @@
                           v-else-if="segment.kind === 'file'"
                           class="message-file-link"
                           :href="toBrowseUrl(segment.path)"
-                          target="_blank"
+                          :download="segment.downloadName || undefined"
+                          :target="segment.downloadName ? undefined : '_blank'"
                           rel="noopener noreferrer"
-                          :title="segment.path"
                         >
                           {{ segment.displayPath }}
                         </a>
@@ -377,9 +382,9 @@
                               v-else-if="segment.kind === 'file'"
                               class="message-file-link"
                               :href="toBrowseUrl(segment.path)"
-                              target="_blank"
+                              :download="segment.downloadName || undefined"
+                              :target="segment.downloadName ? undefined : '_blank'"
                               rel="noopener noreferrer"
-                              :title="segment.path"
                             >
                               {{ segment.displayPath }}
                             </a>
@@ -426,9 +431,9 @@
                                   v-else-if="segment.kind === 'file'"
                                   class="message-file-link"
                                   :href="toBrowseUrl(segment.path)"
-                                  target="_blank"
+                                  :download="segment.downloadName || undefined"
+                                  :target="segment.downloadName ? undefined : '_blank'"
                                   rel="noopener noreferrer"
-                                  :title="segment.path"
                                 >
                                   {{ segment.displayPath }}
                                 </a>
@@ -464,9 +469,9 @@
                                   v-else-if="segment.kind === 'file'"
                                   class="message-file-link"
                                   :href="toBrowseUrl(segment.path)"
-                                  target="_blank"
+                                  :download="segment.downloadName || undefined"
+                                  :target="segment.downloadName ? undefined : '_blank'"
                                   rel="noopener noreferrer"
-                                  :title="segment.path"
                                 >
                                   {{ segment.displayPath }}
                                 </a>
@@ -616,6 +621,10 @@
                 </div>
               </section>
 
+              <time v-if="message.timestampMs && message.role !== 'system'" class="message-timestamp"
+                :datetime="new Date(message.timestampMs).toISOString()">
+                {{ messageTimeFormatter.format(message.timestampMs) }}
+              </time>
               <div
                 v-if="showCopyResponseButton(message) || showEditMessageButton(message)"
                 class="message-toolbar"
@@ -660,7 +669,7 @@
           </div>
         </div>
       </li>
-      </template>
+      </ThreadConversationRows>
       <li v-if="liveOverlay" class="conversation-item conversation-item-overlay">
         <div class="message-row">
           <div class="message-stack">
@@ -878,7 +887,9 @@ import { copyTextToClipboard, copyTextWithSelectionFallback } from '../../utils/
 import MermaidDiagram from './MermaidDiagram.vue'
 import ConversationControlBar from './ConversationControlBar.vue'
 import ThreadActivityGroup from './ThreadActivityGroup.vue'
-import { groupProcessMessages, taskPresentation } from '../../utils/conversationPresentation'
+import ThreadCommandDetails from './ThreadCommandDetails.vue'
+import ThreadConversationRows from './ThreadConversationRows.vue'
+import { groupCompletedTurnActivity, groupProcessMessages, isProcessMessage, taskPresentation } from '../../utils/conversationPresentation'
 import { conversationStates } from '../../api/conversationControl'
 import { isMermaidLanguage } from '../../utils/mermaidRenderer'
 import { vMermaid } from '../../utils/mermaidDirective'
@@ -896,6 +907,7 @@ import {
   renderListItemContentAsHtml as renderListItemHtmlWithState,
   renderMarkdownBlocksAsHtml as renderMarkdownHtmlWithState,
   resolveRelativePath,
+  getBasename,
   toBrowseUrl as toBrowseUrlWithCwd,
   toRenderableImageUrl,
   type HighlightJsLike,
@@ -936,7 +948,10 @@ const fileLinkContextMenuY = ref(0)
 const fileLinkContextBrowseUrl = ref('')
 const fileLinkContextEditUrl = ref('')
 const { isMobile } = useMobile()
-const { t } = useUiLanguage()
+const { t, uiLanguage } = useUiLanguage()
+const messageTimeFormatter = computed(() => new Intl.DateTimeFormat(uiLanguage.value, {
+  dateStyle: 'medium', timeStyle: 'medium', hour12: false,
+}))
 const { buildFeedbackUrl, feedbackBaseUrl, recordVisibleFailure } = useFeedbackDiagnostics()
 const feedbackUrl = feedbackBaseUrl()
 
@@ -1254,6 +1269,7 @@ const props = defineProps<{
   pendingRequests: UiServerRequest[]
   liveOverlay: UiLiveOverlay | null
   isLoading: boolean
+  cachedHistory?: UiMessage[]
   isRunning?: boolean
   isSending?: boolean
   turnStatus?: UiMessage['turnStatus']
@@ -1266,8 +1282,46 @@ const props = defineProps<{
   loadEarlierMessages?: (threadId: string) => Promise<void>
 }>()
 
+type TextPreview = { messages: Array<{ id: string; role: 'user' | 'assistant'; text: string }> }
+const textPreview = ref<TextPreview['messages']>([])
+const loadingTranscriptRef = ref<HTMLElement | null>(null)
+const cachedTranscript = computed(() => {
+  const messages = props.cachedHistory ?? []
+  const { activityByAnchor, hiddenIds } = groupCompletedTurnActivity(messages)
+  return messages.filter(message =>
+    (message.role === 'user' || message.role === 'assistant') && message.text.trim()
+    && !hiddenIds.has(message.id) && activityByAnchor.get(message.id)?.keepAnchor !== false,
+  ).slice(-12).map(message => ({ ...message, text: message.text.slice(0, 8000) }))
+})
+const loadingTranscript = computed(() => cachedTranscript.value.length ? cachedTranscript.value : textPreview.value)
+
+watch(loadingTranscript, () => {
+  const transcript = loadingTranscriptRef.value
+  if (transcript) transcript.scrollTop = transcript.scrollHeight
+}, { flush: 'post' })
+
+watch(() => [props.isLoading, props.activeThreadId, cachedTranscript.value.length > 0] as const, ([loading, threadId, hasCache], _, onCleanup) => {
+  textPreview.value = []
+  if (!loading || !threadId || hasCache) return
+  const request = new AbortController()
+  const timer = window.setTimeout(async () => {
+    try {
+      const response = await fetch('/codex-api/thread-text-preview?' + new URLSearchParams({ threadId }),
+        { signal: request.signal, cache: 'no-store' })
+      const body = response.ok ? await response.json() as TextPreview : undefined
+      if (!request.signal.aborted && Array.isArray(body?.messages)) textPreview.value = body.messages
+    } catch {
+      // The full history already loads independently.
+    }
+  }, 650)
+  onCleanup(() => {
+    window.clearTimeout(timer)
+    request.abort()
+  })
+}, { immediate: true })
+
 const emit = defineEmits<{
-  forkThread: [payload: { threadId: string; turnIndex: number }]
+  forkThread: [payload: { threadId: string; turnId: string }]
   continueOnWeb: [threadId: string]
   retryWriter: [threadId: string, onChecked?: (success: boolean) => void]
   controlAcquired: []
@@ -1310,7 +1364,9 @@ const LOAD_MORE_SCROLL_THRESHOLD_PX = 200
 const renderWindowStart = ref(0)
 const isLoadingMore = ref(false)
 
-const presentedMessages = computed(() => props.messages.filter(message => !hiddenProcessIds.value.has(message.id) && !hiddenFileChangeMessageIds.value.has(message.id)))
+const ungroupedMessages = computed(() => props.messages.filter(message => !hiddenProcessIds.value.has(message.id) && !hiddenFileChangeMessageIds.value.has(message.id)))
+const completedActivity = computed(() => groupCompletedTurnActivity(ungroupedMessages.value))
+const presentedMessages = computed(() => ungroupedMessages.value.filter(message => !completedActivity.value.hiddenIds.has(message.id)))
 const visibleMessages = computed(() => presentedMessages.value.slice(renderWindowStart.value))
 const hasMoreAbove = computed(() => renderWindowStart.value > 0 || props.hasMorePersistedAbove === true)
 
@@ -1460,31 +1516,14 @@ const copyableResponseContentByAnchorId = computed<Record<string, string>>(() =>
   return next
 })
 
-const forkableTurnIndexByAnchorId = computed<Record<string, number>>(() => {
-  const groupedTurns = new Map<string, { anchorMessageId: string; turnIndex: number }>()
-
+const forkableTurnIdByAnchorId = computed<Record<string, string>>(() => {
+  const anchorByTurnId = new Map<string, string>()
   for (const message of props.messages) {
-    if (!isCopyableAssistantMessage(message) || typeof message.turnIndex !== 'number') continue
-
-    const responseKey = `turn:${message.turnIndex}`
-    const existing = groupedTurns.get(responseKey)
-    if (existing) {
-      existing.anchorMessageId = message.id
-      existing.turnIndex = message.turnIndex
-      continue
-    }
-
-    groupedTurns.set(responseKey, {
-      anchorMessageId: message.id,
-      turnIndex: message.turnIndex,
-    })
+    if (!isCopyableAssistantMessage(message) || isProcessMessage(message) || !message.turnId || message.phase === 'commentary'
+      || message.turnStatus === 'inProgress') continue
+    anchorByTurnId.set(message.turnId, message.id)
   }
-
-  const next: Record<string, number> = {}
-  for (const groupedTurn of groupedTurns.values()) {
-    next[groupedTurn.anchorMessageId] = groupedTurn.turnIndex
-  }
-  return next
+  return Object.fromEntries([...anchorByTurnId].map(([turnId, anchorId]) => [anchorId, turnId]))
 })
 
 function showCopyResponseButton(message: UiMessage): boolean {
@@ -1492,7 +1531,7 @@ function showCopyResponseButton(message: UiMessage): boolean {
 }
 
 function showForkResponseButton(message: UiMessage): boolean {
-  return typeof forkableTurnIndexByAnchorId.value[message.id] === 'number'
+  return typeof forkableTurnIdByAnchorId.value[message.id] === 'string'
 }
 
 function mergeFileChangeDiff(first: string, second: string): string {
@@ -1601,7 +1640,7 @@ const standaloneFileChangeSummaryByMessageId = computed<Record<string, TurnFileC
 
   const summaries: Record<string, TurnFileChangeSummary> = {}
   for (const [turnKey, messages] of fileChangeMessagesByTurnKey.entries()) {
-    if (assistantAnchorIdByTurnKey.has(turnKey)) continue
+    if (assistantAnchorIdByTurnKey.has(turnKey) && !messages.some(message => message.turnStatus === 'completed')) continue
     const visibleMessage = messages[messages.length - 1]
     if (!visibleMessage) continue
     summaries[visibleMessage.id] = {
@@ -1617,12 +1656,14 @@ const standaloneFileChangeSummaryByMessageId = computed<Record<string, TurnFileC
 
 const hiddenFileChangeMessageIds = computed(() => {
   const next = new Set<string>()
+  const standaloneSummaries = standaloneFileChangeSummaryByMessageId.value
+  const standaloneIds = new Set(Object.values(standaloneSummaries).flatMap(summary => summary.sourceMessageIds))
   for (const summary of Object.values(anchoredFileChangeSummaryByAnchorId.value)) {
     for (const messageId of summary.sourceMessageIds) {
-      next.add(messageId)
+      if (!standaloneIds.has(messageId)) next.add(messageId)
     }
   }
-  for (const [messageId, summary] of Object.entries(standaloneFileChangeSummaryByMessageId.value)) {
+  for (const [messageId, summary] of Object.entries(standaloneSummaries)) {
     for (const sourceMessageId of summary.sourceMessageIds) {
       if (sourceMessageId !== messageId) {
         next.add(sourceMessageId)
@@ -1633,7 +1674,9 @@ const hiddenFileChangeMessageIds = computed(() => {
 })
 
 function readAnchoredFileChangeSummary(message: UiMessage): TurnFileChangeSummary | null {
-  return anchoredFileChangeSummaryByAnchorId.value[message.id] ?? null
+  const summary = anchoredFileChangeSummaryByAnchorId.value[message.id]
+  if (message.turnStatus === 'completed' && summary?.source === 'metadata') return null
+  return summary ?? null
 }
 
 function readStandaloneFileChangeSummary(message: UiMessage): TurnFileChangeSummary | null {
@@ -1870,12 +1913,12 @@ async function copyResponse(anchorMessageId: string): Promise<void> {
 }
 
 function forkResponse(anchorMessageId: string): void {
-  const turnIndex = forkableTurnIndexByAnchorId.value[anchorMessageId]
-  if (typeof turnIndex !== 'number') return
+  const turnId = forkableTurnIdByAnchorId.value[anchorMessageId]
+  if (!turnId) return
   if (!props.activeThreadId) return
   emit('forkThread', {
     threadId: props.activeThreadId,
-    turnIndex,
+    turnId,
   })
 }
 
@@ -2763,11 +2806,29 @@ onBeforeUnmount(() => {
 .task-status-action { flex-shrink: 0; padding: 4px 7px; border: 0; border-radius: 5px; background: transparent; color: inherit; font: inherit; cursor: pointer; }
 .task-status-action:hover { background: rgb(128 128 128 / 12%); }
 @keyframes task-pulse { 50% { opacity: .35; } }
-@media (max-width: 480px) { .conversation-status-dock { width: calc(100% - 24px); gap: 0; padding: 3px 0; } .task-status-bar { flex-basis: 100%; } }
+@media (max-width: 480px) { .conversation-status-dock { width: calc(100% - 24px); gap: 0; padding: 3px 0; } .task-status-bar { flex-basis: 160px; } }
 @media (prefers-reduced-motion: reduce) { [data-state='running'] .task-status-dot { animation: none; } }
 
 .conversation-root {
   @apply relative h-full min-h-0 min-w-0 p-0 flex flex-col overflow-y-hidden overflow-x-hidden bg-transparent border-none rounded-none;
+}
+
+.conversation-text-preview {
+  display: grid;
+  gap: 0.75rem;
+  max-height: 55vh;
+  overflow-y: auto;
+  margin-top: 0.75rem;
+  text-align: start;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.conversation-text-preview article[data-role="user"] {
+  justify-self: end;
+  border: 1px solid currentColor;
+  border-radius: 0.75rem;
+  padding: 0.5rem 0.75rem;
 }
 
 .conversation-loading {
@@ -2959,6 +3020,16 @@ onBeforeUnmount(() => {
 .message-body[data-role='user'] {
   @apply ml-auto items-end;
   align-self: flex-end;
+}
+
+.message-timestamp {
+  @apply mt-0.5 text-xs text-zinc-500 opacity-0;
+}
+
+:global(:root.dark) .message-timestamp { @apply text-zinc-400; }
+.message-body:focus-within > .message-timestamp { opacity: 1; }
+@media (hover: hover) {
+  .message-body:hover > .message-timestamp { opacity: 1; }
 }
 
 .message-toolbar {
@@ -3379,8 +3450,17 @@ onBeforeUnmount(() => {
   @apply block bg-transparent p-0 text-inherit;
 }
 
+.message-list-item-content :deep(.message-file-link),
 .message-file-link {
+  overflow-wrap: anywhere;
   @apply text-sm leading-relaxed text-[#0969da] no-underline hover:text-[#1f6feb] hover:underline underline-offset-2;
+}
+
+.message-body :deep(a[download]) {
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 38%, transparent);
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
 }
 
 .file-link-context-menu {

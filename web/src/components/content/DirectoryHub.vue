@@ -196,7 +196,7 @@
       <SkillsHub
         ref="skillsHub"
         :try-in-flight-key="props.tryInFlightKey"
-        @skills-changed="emit('skills-changed')"
+        @skills-changed="emit('extensions-changed')"
         @try-item="(payload) => emit('try-item', payload)"
       >
         <template #after-installed>
@@ -385,7 +385,7 @@
 
 <script setup lang="ts">
 import { describeExtension } from '../../utils/extensionDescriptions'
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   getMethodCatalog,
@@ -473,7 +473,7 @@ export type DirectoryTryItemPayload = {
 }
 
 const emit = defineEmits<{
-  'skills-changed': []
+  'extensions-changed': []
   'try-item': [payload: DirectoryTryItemPayload]
 }>()
 
@@ -530,7 +530,7 @@ let toastTimer: ReturnType<typeof setTimeout> | null = null
 const activeCopy = computed(() => tabs.find((tab) => tab.id === activeTab.value) ?? tabs[0])
 const supportsPlugins = computed(() =>
   !methodsLoaded.value ||
-  ['plugin/list', 'plugin/read', 'plugin/install', 'plugin/uninstall'].every((method) => methodSet.value.has(method)),
+  ['plugin/installed', 'plugin/read', 'plugin/install', 'plugin/uninstall'].every((method) => methodSet.value.has(method)),
 )
 const supportsApps = computed(() => !methodsLoaded.value || methodSet.value.has('app/list'))
 const supportsMcps = computed(() => !methodsLoaded.value || methodSet.value.has('mcpServerStatus/list'))
@@ -842,18 +842,22 @@ async function loadMethods(): Promise<void> {
   }
 }
 
-async function loadPlugins(): Promise<void> {
+let pluginLoadGeneration = 0
+async function loadPlugins(refresh = false): Promise<void> {
   if (!supportsPlugins.value) return
+  const generation = ++pluginLoadGeneration
+  const cwd = props.cwd?.trim()
   isLoadingPlugins.value = true
   pluginError.value = ''
   try {
-    const cwd = props.cwd?.trim()
-    if (supportsApps.value) void loadApps()
-    plugins.value = await getInstalledPlugins(cwd ? [cwd] : undefined)
+    const installed = await getInstalledPlugins(cwd ? [cwd] : undefined, refresh)
+    if (generation === pluginLoadGeneration) plugins.value = installed
   } catch (error) {
-    pluginError.value = error instanceof Error ? error.message : 'Failed to load plugins'
+    if (generation === pluginLoadGeneration) {
+      pluginError.value = error instanceof Error ? error.message : 'Failed to load plugins'
+    }
   } finally {
-    isLoadingPlugins.value = false
+    if (generation === pluginLoadGeneration) isLoadingPlugins.value = false
   }
 }
 
@@ -904,7 +908,7 @@ function refreshActiveTab(forceReload = false): void {
 async function manualRefreshActiveTab(): Promise<void> {
   isManualRefreshInFlight.value = true
   try {
-    if (activeTab.value === 'plugins') await loadPlugins()
+    if (activeTab.value === 'plugins') await loadPlugins(true)
     else if (activeTab.value === 'apps') await loadApps()
     else if (activeTab.value === 'skills') await Promise.all([
       skillsHub.value?.refresh(),
@@ -925,7 +929,7 @@ async function openPluginDetail(plugin: DirectoryPluginSummary): Promise<void> {
   try {
     selectedPluginDetail.value = await readDirectoryPlugin(plugin)
     selectedPlugin.value = selectedPluginDetail.value.summary
-    if (supportsApps.value && apps.value.length === 0) await loadApps()
+    if (selectedPluginDetail.value.apps.length > 0 && apps.value.length === 0) await loadApps()
     await refreshMcpStatusesForPluginDetail()
   } catch (error) {
     pluginDetailError.value = error instanceof Error ? error.message : 'Failed to load plugin'
@@ -971,6 +975,7 @@ async function installSelectedPlugin(): Promise<void> {
   isPluginActionInFlight.value = true
   try {
     const result = await installDirectoryPlugin(selectedPlugin.value)
+    emit('extensions-changed')
     installAuthApps.value = result.appsNeedingAuth
     showToast(`${selectedPlugin.value.displayName} plugin installed`)
     const openedAppLogin = openFirstAppLoginIfNeeded(result.appsNeedingAuth)
@@ -995,6 +1000,7 @@ async function uninstallSelectedPlugin(): Promise<void> {
   try {
     const name = selectedPlugin.value.displayName
     await uninstallDirectoryPlugin(selectedPlugin.value.id)
+    emit('extensions-changed')
     showToast(`${name} plugin uninstalled`)
     closePluginDetail()
     await loadPlugins()
@@ -1011,6 +1017,7 @@ async function toggleSelectedPlugin(): Promise<void> {
   try {
     const next = !selectedPlugin.value.enabled
     await setDirectoryPluginEnabled(selectedPlugin.value.id, next)
+    emit('extensions-changed')
     selectedPlugin.value = { ...selectedPlugin.value, enabled: next }
     if (selectedPluginDetail.value) {
       selectedPluginDetail.value = {
@@ -1076,19 +1083,10 @@ watch(() => props.cwd, () => {
   if (activeTab.value === 'plugins') void loadPlugins()
 })
 watch(() => props.threadId, () => {
-  if (activeTab.value === 'apps' || activeTab.value === 'plugins') void loadApps()
+  if (activeTab.value === 'apps') void loadApps()
 })
 
-let syncTimer: number | undefined
-onUnmounted(() => window.clearInterval(syncTimer))
 onMounted(async () => {
-  syncTimer = window.setInterval(async () => {
-    if (document.hidden || activeTab.value !== 'plugins' || isLoadingPlugins.value) return
-    try {
-      const installed = await getInstalledPlugins(props.cwd ? [props.cwd] : undefined)
-      plugins.value = installed
-    } catch { /* Keep the last usable directory while offline. */ }
-  }, 30_000)
   await loadMethods()
   refreshActiveTab()
 })

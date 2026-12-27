@@ -1,6 +1,6 @@
 # codex-web
 
-Current Windows tray version is **1.8.0**. See the [GitHub Release](https://github.com/I-am-TonyWu/codex-web/releases/tag/v1.8.0) and [changelog](docs/CHANGELOG-1.8.0.md).
+[**Codex Web 2.4.0**](https://github.com/I-am-TonyWu/codex-web/releases/tag/v2.4.0) · The tray checks the desktop version every two minutes and restarts an outdated Web backend when idle. No scheduled task or PowerShell required.
 
 **English** · [Version history](docs/RELEASES.md) · [GitHub Releases](https://github.com/I-am-TonyWu/codex-web/releases) · [简体中文](README.md)
 
@@ -13,7 +13,7 @@ Customized from [friuns2/codex-mobile](https://github.com/friuns2/codex-mobile) 
 
 ## Download and requirements
 
-Read the [changes since the last public release](docs/CHANGELOG-1.8.0.md), [host migration guide](migration/README.md), and [Windows sandbox guidance](docs/WINDOWS-SANDBOX.md).
+See the [Release notes](docs/CHANGELOG-2.4.0.md), [host migration guide](migration/README.md), and [Windows sandbox guidance](docs/WINDOWS-SANDBOX.md).
 
 - [Download the Windows x64 release](https://github.com/I-am-TonyWu/codex-web/releases/latest). Choose `CodexWebTray.exe`, not GitHub's automatically generated source archive.
 - Windows 10/11 x64 with .NET Framework 4.8 and a working, signed-in Codex Windows desktop installation.
@@ -154,6 +154,6 @@ Layout: `web/` contains the Vue/TypeScript UI and server, `tray/` contains the C
 
 ## License and acknowledgments
 
-[MIT](LICENSE). Original copyright notices for Pavel Voronin and Igor Levochkin are retained. Windows tray/customizations are maintained in the I-am-TonyWu project. Node.js and dependency licenses are included in the runtime. The GitHub mark links to the upstream project and implies no endorsement. See [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES.md).
+[MITNC-1.0](LICENSE) applies to original project changes and excludes Anthropic and other defined parties. Upstream MIT and third-party licenses remain unchanged. Original copyright notices for Pavel Voronin and Igor Levochkin are retained. Windows tray/customizations are maintained in the I-am-TonyWu project. Node.js and dependency licenses are included in the runtime. The GitHub mark links to the upstream project and implies no endorsement. See [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES.md).
 
 Preview: **[1.4.4](https://github.com/I-am-TonyWu/codex-web/releases/tag/v1.4.4)**. See [release notes](docs/releases/1.4.4.md). Stable downloads remain at `/releases/latest`.

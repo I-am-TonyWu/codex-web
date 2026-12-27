@@ -1,4 +1,6 @@
 import { stat, readFile } from 'node:fs/promises'
+import { createReadStream } from 'node:fs'
+import { createInterface } from 'node:readline'
 import { isAbsolute, join } from 'node:path'
 
 export type SessionRecoveredFileChange = {
@@ -230,6 +232,37 @@ export async function readCachedSessionSkillInputsByTurn(
   const skillsByTurnId = buildSessionSkillInputsByTurn(sessionLogRaw)
   setCachedEntry(sessionSkillInputCache, sessionPath, currentStat.size, currentStat.mtimeMs, skillsByTurnId)
   return skillsByTurnId
+}
+
+export async function readSessionSkillInputsInRange(
+  sessionPath: string,
+  range: { start: number; end: number },
+): Promise<Map<string, SessionRecoveredSkillInput[]>> {
+  if (range.start === range.end) return new Map()
+  const file = createReadStream(sessionPath, { start: range.start, end: range.end - 1, encoding: 'utf8' })
+  const lines = createInterface({ input: file, crlfDelay: Infinity })
+  const records: string[] = []
+  let fileError: Error | undefined
+  const stop = (error: Error) => {
+    fileError = error
+    lines.close()
+  }
+  file.once('error', stop)
+  lines.once('error', stop)
+  try {
+    for await (const line of lines) {
+      const header = line.slice(0, 180)
+      if (header.includes('"turn_context"') || header.includes('"task_started"')
+        || (header.includes('"response_item"') && (line.includes('<skill>') || line.includes('\\u003cskill')))) {
+        records.push(line)
+      }
+    }
+    if (fileError) throw fileError
+    return buildSessionSkillInputsByTurn(records.join('\n'))
+  } finally {
+    lines.close()
+    file.destroy()
+  }
 }
 
 export function mergeSessionSkillInputsIntoTurnsFromMap(

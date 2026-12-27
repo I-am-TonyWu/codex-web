@@ -99,6 +99,8 @@ export type CommandExecutionData = {
   cwd: string | null
   status: 'inProgress' | 'completed' | 'failed' | 'declined' | 'interrupted'
   aggregatedOutput: string
+  detailsDeferred?: boolean
+  commandTrimmed?: boolean
   exitCode: number | null
 }
 
@@ -210,6 +212,7 @@ export type UiMessage = {
   id: string
   role: 'user' | 'assistant' | 'system'
   text: string
+  timestampMs?: number
   images?: string[]
   skills?: Array<{ name: string; path: string }>
   fileAttachments?: UiFileAttachment[]
@@ -222,6 +225,8 @@ export type UiMessage = {
   plan?: UiPlanData
   turnId?: string
   turnIndex?: number
+  phase?: 'commentary' | 'final_answer'
+  turnDurationMs?: number
   turnStatus?: 'inProgress' | 'completed' | 'interrupted' | 'failed'
   isAutomationRun?: boolean
   automationDisplayName?: string | null

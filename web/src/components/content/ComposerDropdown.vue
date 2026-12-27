@@ -54,7 +54,7 @@
             {{ emptyText }}
           </li>
         </ul>
-
+        <slot />
       </div>
     </div>
   </div>
@@ -88,6 +88,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'update:modelValue': [value: string]
+  open: []
 }>()
 
 const rootRef = ref<HTMLElement | null>(null)
@@ -206,17 +207,20 @@ function onDocumentPointerDown(event: PointerEvent): void {
   searchQuery.value = ''
 }
 
+watch(filteredOptions, () => { if (isOpen.value) void nextTick(updateMenuPosition) })
+
 watch(isOpen, (open) => {
   if (!open) {
     removeLayoutListeners()
     menuWrapStyle.value = {}
     return
   }
+  emit('open')
   addLayoutListeners()
   nextTick(() => {
     updateMenuPosition()
     window.requestAnimationFrame(updateMenuPosition)
-    if (enableSearch.value) searchInputRef.value?.focus()
+    if (enableSearch.value && !window.matchMedia('(pointer: coarse)').matches) searchInputRef.value?.focus()
   })
 })
 
@@ -270,6 +274,8 @@ onBeforeUnmount(() => {
 }
 
 .composer-dropdown-menu {
+  max-height: calc(100dvh - 16px);
+  overflow-y: auto;
   @apply m-0 min-w-56 rounded-xl border border-zinc-200 bg-white p-1 shadow-lg;
 }
 

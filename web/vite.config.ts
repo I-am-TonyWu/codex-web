@@ -10,7 +10,9 @@ import { attachNotificationsWebSocket } from "./src/server/webSocket";
 import tailwindcss from "@tailwindcss/vite";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { basename } from "node:path";
+import { writeFile } from "node:fs/promises";
+import { brotliCompressSync, constants, gzipSync } from "node:zlib";
+import { basename, join } from "node:path";
 
 function getWorktreeName(): string {
   const normalizedCwd = process.cwd().replace(/\\/g, "/");
@@ -125,6 +127,41 @@ export default defineConfig({
     vue(),
     tailwindcss(),
     {
+      name: "preload-direct-conversation",
+      apply: "build",
+      transformIndexHtml: {
+        order: "post",
+        handler(html, context) {
+          const conversation = Object.values(context.bundle ?? {}).find(entry =>
+            entry.type === "chunk" && entry.isDynamicEntry && entry.name === "ThreadConversation");
+          if (conversation?.type !== "chunk") return html;
+          const assets = {
+            scripts: [conversation.fileName, ...conversation.imports].map(file => "/" + file),
+            styles: [...(conversation.viteMetadata?.importedCss ?? [])].map(file => "/" + file),
+          };
+          return html.replace("{ scripts: [], styles: [] } /* conversation-assets */", JSON.stringify(assets));
+        },
+      },
+    },
+    {
+      name: "precompress-frontend",
+      async writeBundle(options, bundle) {
+        if (!options.dir) return;
+        const directory = options.dir;
+        await Promise.all(Object.values(bundle).flatMap(entry => {
+          if (!/^assets\/.*\.(?:css|js|svg)$/.test(entry.fileName)) return [];
+          const source = Buffer.from(entry.type === "chunk" ? entry.code : entry.source);
+          if (source.length < 1024) return [];
+          // Precompress the workbench once at build time for smaller cold starts.
+          const critical = /^assets\/(?:index|vue-vendor|ThreadConversation)-[\w-]+\.(?:js|css)$/.test(entry.fileName);
+          const gzip = gzipSync(source, { level: critical ? 9 : 6 });
+          const brotli = brotliCompressSync(source, { params: { [constants.BROTLI_PARAM_QUALITY]: critical ? 11 : 5 } });
+          return [writeFile(join(directory, entry.fileName + ".gz"), gzip),
+            writeFile(join(directory, entry.fileName + ".br"), brotli)];
+        }));
+      },
+    },
+    {
       name: "codex-bridge",
       configureServer(server) {
         const bridge = createCodexBridgeMiddleware();
@@ -132,10 +169,11 @@ export default defineConfig({
         app.use((req, res, next) => { if (!isDirectLocalRequest(req)) { res.status(403).end("Development access is local only."); return; } next(); });
         app.use(requestPolicy);
         app.use(createLocalFileRouter());
+        app.use(bridge.workspaceRead.route);
         app.use(bridge);
         server.middlewares.use(app);
         const closeSocket = server.httpServer ? attachNotificationsWebSocket(server.httpServer as Server, bridge.subscribeNotifications, isDirectLocalRequest) : () => {};
-        server.httpServer?.once("close", () => { closeSocket(); bridge.dispose(); });
+        server.httpServer?.once("close", () => { closeSocket(); bridge.workspaceRead.close(); bridge.dispose(); });
 
       },
     },

@@ -22,6 +22,72 @@ export function groupProcessMessages(messages: UiMessage[]): Map<string, UiMessa
   return groups
 }
 
+export function formatTurnDuration(durationMs: number): string {
+  if (!Number.isFinite(durationMs) || durationMs <= 0) {
+    return '<1s'
+  }
+
+  const totalSeconds = Math.max(1, Math.round(durationMs / 1000))
+  const hours = Math.floor(totalSeconds / 3600)
+  const minutes = Math.floor((totalSeconds % 3600) / 60)
+  const seconds = totalSeconds % 60
+  const parts: string[] = []
+
+  if (hours > 0) {
+    parts.push(`${hours}h`)
+  }
+
+  if (minutes > 0 || hours > 0) {
+    parts.push(`${minutes}m`)
+  }
+
+  const displaySeconds = seconds > 0 || parts.length === 0 ? seconds : 0
+  parts.push(`${displaySeconds}s`)
+  return parts.join(' ')
+}
+
+export type CompletedTurnActivity = { messages: UiMessage[]; durationMs?: number; keepAnchor: boolean }
+
+export function groupCompletedTurnActivity(messages: UiMessage[]): {
+  activityByAnchor: Map<string, CompletedTurnActivity>
+  hiddenIds: Set<string>
+} {
+  const byTurn = new Map<string, UiMessage[]>()
+  for (const message of messages) {
+    if (!message.turnId) continue
+    const turn = byTurn.get(message.turnId)
+    if (turn) turn.push(message)
+    else byTurn.set(message.turnId, [message])
+  }
+
+  const activityByAnchor = new Map<string, CompletedTurnActivity>()
+  const hiddenIds = new Set<string>()
+  for (const turn of byTurn.values()) {
+    const summary = turn.find(message => message.messageType === 'worked')
+    const status = turn.find(message => message !== summary && message.turnStatus)?.turnStatus ?? summary?.turnStatus
+    if (status !== 'completed') continue
+
+    const replies = turn.filter(message =>
+      (message.messageType === 'agentMessage' || message.messageType === 'agentMessage.live') && message.text.trim(),
+    )
+    const legacyAnswer = replies.some(message => message.phase === 'final_answer')
+      ? undefined : replies.reverse().find(message => !message.phase)
+    const steps = turn.filter(message => message.role !== 'user'
+      && message.messageType !== 'worked' && message.messageType !== 'imageGeneration'
+      && message.messageType !== 'plan' && message.messageType !== 'turnError'
+      && message.phase !== 'final_answer' && message !== legacyAnswer)
+    const anchor = steps[0] ?? summary ?? turn.find(message => message.role !== 'user')
+    const durationMs = turn.find(message => message !== summary && typeof message.turnDurationMs === 'number')?.turnDurationMs
+      ?? summary?.turnDurationMs
+    if (!anchor || (!steps.length && !summary && durationMs === undefined)) continue
+
+    activityByAnchor.set(anchor.id, { messages: steps, durationMs, keepAnchor: !steps.length && anchor !== summary })
+    for (const step of steps.slice(1)) hiddenIds.add(step.id)
+    if (summary && summary !== anchor) hiddenIds.add(summary.id)
+  }
+  return { activityByAnchor, hiddenIds }
+}
+
 export function commandAction(command: string): string {
   // Only describe recognizable operations. Never expose a script or claim an
   // outcome based on arbitrary output text.

@@ -4,10 +4,10 @@ $sourceRoot = $PSScriptRoot
 $outputRoot = Join-Path (Split-Path $sourceRoot -Parent) 'artifacts'
 New-Item -ItemType Directory -Path $outputRoot -Force | Out-Null
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-$references = @('/r:System.Windows.Forms.dll','/r:System.Drawing.dll','/r:System.Web.Extensions.dll','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll','/r:System.Security.dll')
-$sources = @('Monitor.cs','Runtime.cs','TrayApp.cs','SecuritySettings.cs','CloudflareSite.cs','OpenCodeService.cs') | ForEach-Object { Join-Path $sourceRoot $_ }
+$references = @('/r:System.Management.dll','/r:System.Windows.Forms.dll','/r:System.Drawing.dll','/r:System.Web.Extensions.dll','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll','/r:System.Security.dll')
+$sources = @('VersionWatch.cs','Monitor.cs','Runtime.cs','TrayApp.cs','SecuritySettings.cs','CloudflareSite.cs','OpenCodeService.cs','Preview.cs') | ForEach-Object { Join-Path $sourceRoot $_ }
 if ($Test) {
-    foreach ($name in @('MonitorTests','SecurityTests','DualServiceTests')) {
+    foreach ($name in @('VersionWatchTests','MonitorTests','SecurityTests','DualServiceTests')) {
         & $compiler /nologo /target:exe /platform:x64 "/main:CodexWebTray.$name" "/out:$outputRoot\$name.exe" @references @sources "$sourceRoot\$name.cs"
         if ($LASTEXITCODE -ne 0) { throw "$name compilation failed" }
         & "$outputRoot\$name.exe"

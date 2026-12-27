@@ -77,7 +77,7 @@ const HTML_ESCAPE_MAP: Record<string, string> = {
   '\'': '&#39;',
 }
 
-const PLAIN_LINK_PATTERN = /(?:codex:\/\/threads\/|conversation:\/\/)[A-Za-z0-9-]+|https?:\/\/[^\s<>"'`，。；：！？、()[\]{}「」『』《》]+|file:\/\/[^\n<>"'`，。；：！？、[\]{}「」『』《》]+|["'](?:[A-Za-z]:[\\/]|~\/|\.{1,2}\/|\/)[^\n"']+["']|`(?:[A-Za-z]:[\\/]|~\/|\.{1,2}\/|\/)[^`\n]+`/gu
+const PLAIN_LINK_PATTERN = /(?<![\w/])(?:[A-Za-z]:[\\/])[^\n<>"'\x60，。；：！？、|:*?]+?\.[a-zA-Z0-9]{1,12}(?=$|\.(?=\s|$)|[\s,;!?，。；：！？、|）)\]】*])|(?:codex:\/\/threads\/|conversation:\/\/)[A-Za-z0-9-]+|https?:\/\/[^\s<>"'`，。；：！？、()[\]{}「」『』《》]+|file:\/\/[^\n<>"'`，。；：！？、[\]{}「」『』《》]+|["'](?:[A-Za-z]:[\\/]|~\/|\.{1,2}\/|\/)[^\n"']+["']|`(?:[A-Za-z]:[\\/]|~\/|\.{1,2}\/|\/)[^`\n]+`/gu
 const TRAILING_PUNCT_REGEX = /[.,;:!?，。；：！？、]$/u
 const URL_SCHEME_REGEX = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//u
 const HTTP_URL_PREFIX_REGEX = /^https?:\/\//u
@@ -169,7 +169,15 @@ function isFilePath(value: string): boolean {
   return BARE_REL_PATH_REGEX.test(value)
 }
 
-function getBasename(pathValue: string): string {
+function fileSegment(value: string, ref: { path: string; line: number | null }): InlineSegment {
+  const name = getBasename(ref.path)
+  const displayPath = ref.line ? name + ':' + ref.line : name
+  // Preserve navigation to source lines and folders, including the existing context menu.
+  const downloadName = !ref.line && /\.[^.\s]+$/u.test(name) ? name : ''
+  return { kind: 'file', value, path: ref.path, displayPath, downloadName }
+}
+
+export function getBasename(pathValue: string): string {
   const normalized = pathValue.includes('\\') ? pathValue.replace(/\\/gu, '/') : pathValue
   const name = normalized.split('/').filter(Boolean).pop()
   return name || pathValue
@@ -354,7 +362,10 @@ function parseMarkdownLinkToken(value: string): { label: string; target: string 
   const targetRaw = trimmed.slice(labelCloseIndex + 2, -1).trim()
   if (labelRaw.includes('\n') || targetRaw.includes('\n')) return null
   const label = trimLinkWrappers(labelRaw).core.trim() || labelRaw
-  const target = trimLinkWrappers(targetRaw).core.trim()
+  let target = trimLinkWrappers(targetRaw).core.trim().replace(/^\/(?=[A-Za-z]:[\\/])/u, '')
+  if (target.includes('%') && !URL_SCHEME_REGEX.test(target)) {
+    try { target = decodeURIComponent(target) } catch { /* A literal percent is valid in filenames. */ }
+  }
   if (!target) return null
   return { label, target }
 }
@@ -481,7 +492,7 @@ function applyInlineMarkdownMarkers(segments: InlineSegment[]): InlineSegment[] 
 }
 
 function mightContainPlainLink(text: string): boolean {
-  return text.includes('://') || text.includes('"') || text.includes('\'') || text.includes('`')
+  return /[A-Za-z]:[\\/]/u.test(text) || text.includes('://') || text.includes('"') || text.includes('\'') || text.includes('`')
 }
 
 function splitPlainTextByLinks(
@@ -521,8 +532,8 @@ function splitPlainTextByLinks(
     }
     const wrapped = trimLinkWrappers(token)
     token = wrapped.core
-    const leading = wrapped.leading
-    const trailing = wrapped.trailing + trailingPunctuation
+    const leading = wrapped.leading.replace(/[\x60"']/gu, '')
+    const trailing = wrapped.trailing.replace(/[\x60"']/gu, '') + trailingPunctuation
 
     if (leading) {
       segments.push({ kind: 'text', value: leading })
@@ -542,13 +553,7 @@ function splitPlainTextByLinks(
     } else {
       const ref = parseFileReference(token)
       if (ref) {
-        segments.push({
-          kind: 'file',
-          value: token,
-          path: ref.path,
-          displayPath: token,
-          downloadName: getBasename(ref.path),
-        })
+        segments.push(fileSegment(token, ref))
         if (trailing) segments.push({ kind: 'text', value: trailing })
       } else {
         segments.push({ kind: 'text', value: match[0] })
@@ -644,13 +649,7 @@ function splitTextByFileUrls(
     } else {
       const ref = parseFileReference(target)
       if (ref) {
-        segments.push({
-          kind: 'file',
-          value: target,
-          path: ref.path,
-          displayPath: label || target,
-          downloadName: getBasename(ref.path),
-        })
+        segments.push(fileSegment(target, ref))
       } else {
         segments.push({ kind: 'text', value: token })
       }
@@ -724,13 +723,7 @@ function parseCodeAwareTextSegments(value: string): InlineSegment[] {
         } else {
           const markdownFileReference = parseFileReference(markdownLink.target)
           if (markdownFileReference) {
-            segments.push({
-              kind: 'file',
-              value: markdownLink.target,
-              path: markdownFileReference.path,
-              displayPath: markdownLink.label || markdownLink.target,
-              downloadName: getBasename(markdownFileReference.path),
-            })
+            segments.push(fileSegment(markdownLink.target, markdownFileReference))
           } else {
             segments.push({ kind: 'code', value: token })
           }
@@ -744,16 +737,7 @@ function parseCodeAwareTextSegments(value: string): InlineSegment[] {
         } else {
           const fileReference = parseFileReference(token)
           if (fileReference) {
-            const displayPath = fileReference.line
-              ? `${fileReference.path}:${String(fileReference.line)}`
-              : fileReference.path
-            segments.push({
-              kind: 'file',
-              value: token,
-              path: fileReference.path,
-              displayPath,
-              downloadName: getBasename(fileReference.path),
-            })
+            segments.push(fileSegment(token, fileReference))
           } else {
             segments.push({ kind: 'code', value: token })
           }
@@ -775,6 +759,18 @@ function parseCodeAwareTextSegments(value: string): InlineSegment[] {
 }
 
 function parseInlineSegmentsUncached(text: string): InlineSegment[] {
+  if (text.includes(':codex-file-citation{')) {
+    const segments: InlineSegment[] = []
+    let cursor = 0
+    for (const match of text.matchAll(/:{1,2}codex-file-citation\{((?:[^"{}\n]|"(?:[^"\\\n]|\\.)*")*)\}/gu)) {
+      const path = /(?:^|\s)path="((?:[^"\\]|\\.)*)"/u.exec(match[1]!)?.[1]?.replace(/\\\\/gu, '\\')
+      const ref = path && parseFileReference(path)
+      if (!ref) continue
+      segments.push(...parseInlineSegmentsUncached(text.slice(cursor, match.index)), fileSegment(path, ref))
+      cursor = match.index + match[0].length
+    }
+    if (cursor) return [...segments, ...parseInlineSegmentsUncached(text.slice(cursor))]
+  }
   const hasInlineCodeMarker = text.includes('`')
   const linkFirstSegments = splitTextByFileUrls(text, {
     applyMarkdownMarkers: !hasInlineCodeMarker,
@@ -1504,7 +1500,8 @@ export function renderInlineSegmentsAsHtml(
       if (segment.kind === 'italic') return `<em class="message-italic-text">${escapeHtml(segment.value)}</em>`
       if (segment.kind === 'strikethrough') return `<s class="message-strikethrough-text">${escapeHtml(segment.value)}</s>`
       if (segment.kind === 'file') {
-        return `<a class="message-file-link" href="${escapeHtml(toBrowseUrl(segment.path, cwd))}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(segment.path)}">${escapeHtml(segment.displayPath)}</a>`
+        const action = segment.downloadName ? 'download="' + escapeHtml(segment.downloadName) + '"' : 'target="_blank" rel="noopener noreferrer"'
+        return `<a class="message-file-link" href="${escapeHtml(toBrowseUrl(segment.path, cwd))}" ${action}>${escapeHtml(segment.displayPath)}</a>`
       }
       if (segment.kind === 'url') {
         return `<a class="message-file-link" href="${escapeHtml(segment.href)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(segment.href)}">${escapeHtml(segment.value)}</a>`

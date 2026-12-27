@@ -262,6 +262,7 @@
             class="project-header-row"
             role="button"
             tabindex="0"
+            :aria-expanded="!isCollapsed(group.projectName) || isSearchActive"
             @click="toggleProjectCollapse(group.projectName)"
             @contextmenu.prevent="openProjectContextMenu(group.projectName)"
             @keydown="onProjectHeaderKeyDown($event, group.projectName)"
@@ -288,6 +289,9 @@
               <span class="project-title" :title="getProjectTooltipTitle(group.projectName)">
                 {{ getProjectVisibleName(group) }}
               </span>
+              <span v-if="isCollapsed(group.projectName) && !isSearchActive && runningProjectNames.has(group.projectName)"
+                class="thread-status-indicator project-running-indicator" data-state="working"
+                role="img" :aria-label="t('A conversation is running')" :title="t('A conversation is running')" />
               <span
                 v-if="projectHasAutomation(group.projectName)"
                 class="thread-row-automation-chip"
@@ -1306,6 +1310,10 @@ const filteredGroups = computed<UiProjectGroup[]>(() => {
     return !isSearchActive.value && group.threads.length === 0 ? [{ ...group, threads }] : []
   })
 })
+
+const runningProjectNames = computed(() => new Set(props.groups
+  .filter(group => group.threads.some(thread => thread.inProgress))
+  .map(group => group.projectName)))
 
 const isChronologicalView = computed(() => threadViewMode.value === 'chronological')
 
@@ -3385,6 +3393,11 @@ onBeforeUnmount(() => {
 
 .thread-status-indicator[data-state='working'] {
   @apply border-2 border-zinc-500 border-t-transparent bg-transparent animate-spin;
+}
+
+.project-running-indicator { @apply inline-block shrink-0; }
+@media (prefers-reduced-motion: reduce) {
+  .project-running-indicator[data-state='working'] { animation: none; }
 }
 
 .thread-status-indicator[data-state='awaiting-approval'] {

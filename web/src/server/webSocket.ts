@@ -9,7 +9,10 @@ export function attachNotificationsWebSocket(server: Server, subscribe: Subscrib
   const cleanups = new Set<() => void>()
   let disposed = false
   const upgrade = (req: IncomingMessage, socket: import('node:stream').Duplex, head: Buffer) => {
-    if (req.url?.split('?')[0] !== '/codex-api/ws') return
+    if (req.url?.split('?')[0] !== '/codex-api/ws') {
+      socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n')
+      return
+    }
     if (!isRequestOriginAllowed(req) || !authorized(req)) {
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); return
     }

@@ -1,6 +1,6 @@
 import { withControlRequests } from './controlTestFixture'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { getExtensions, getSkillsList, startThreadTurn } from './codexGateway'
+import { getInstalledExtensions, getInstalledPlugins, startThreadTurn } from './codexGateway'
 import { describeExtension } from '../utils/extensionDescriptions'
 
 afterEach(() => vi.unstubAllGlobals())
@@ -12,7 +12,9 @@ describe('extension selections', () => {
     ]
     const fetcher = vi.fn(async () => new Response(JSON.stringify({skills:{data:[{skills},{skills}]},plugins:{marketplaces:[]}})))
     vi.stubGlobal('fetch', fetcher)
-    const [result] = await Promise.all([getSkillsList(['C:/test-extensions']),getExtensions(['C:/test-extensions'])])
+    const [{ skills: result }] = await Promise.all([
+      getInstalledExtensions(['C:/test-extensions']), getInstalledPlugins(['C:/test-extensions']),
+    ])
     expect(result).toHaveLength(2)
     expect(result[0].path).toBe(skills[0].path)
     expect(result[0].description).toBe('full description')

@@ -6,6 +6,9 @@ type RpcRequestBody = {
   method: string
   params?: unknown
   requestId?: string
+  conversationView?: 'paged'
+  compact?: boolean
+  historyRevision?: string
 }
 
 export type RpcNotification = {
@@ -29,8 +32,11 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null
 }
 
-export async function rpcCall<T>(method: string, params?: unknown): Promise<T> {
+export async function rpcCall<T>(method: string, params?: unknown, options?: { conversationView?: boolean; historyRevision?: string; compact?: boolean }): Promise<T> {
   const body: RpcRequestBody = { method, params: params ?? null }
+  if (options?.compact) body.compact = true
+  if (options?.conversationView) body.conversationView = 'paged'
+  if (options?.historyRevision !== undefined) body.historyRevision = options.historyRevision
   const headers = await rpcControlHeaders(method, params)
   const threadId = (params as { threadId?: string } | null)?.threadId
   if (['turn/start', 'turn/steer', 'codexui/queue/steer'].includes(method) && threadId) body.requestId = await sendRequestId(threadId, { method, params: body.params })

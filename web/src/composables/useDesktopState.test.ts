@@ -23,7 +23,7 @@ const gatewayMocks = vi.hoisted(() => ({
   getAvailableModelIds: vi.fn(),
   getCurrentModelConfig: vi.fn(),
   getPendingServerRequests: vi.fn(),
-  getSkillsList: vi.fn(),
+  getInstalledExtensions: vi.fn(),
   getThreadDetail: vi.fn(),
   getThreadGroupsPage: vi.fn(),
   getThreadQueueState: vi.fn(),
@@ -929,15 +929,16 @@ describe('startup request deduplication', () => {
       nextCursor: null,
     })
     gatewayMocks.getAvailableCollaborationModes.mockResolvedValue([{ value: 'default', label: 'Default' }])
-    gatewayMocks.getSkillsList.mockResolvedValue([
-      {
+    gatewayMocks.getInstalledExtensions.mockResolvedValue({
+      skills: [{
         name: 'example',
         description: 'Example skill',
         path: '/tmp/project/.agents/skills/example/SKILL.md',
         scope: 'project',
         enabled: true,
-      },
-    ])
+      }],
+      plugins: [],
+    })
     gatewayMocks.getAccountRateLimits.mockResolvedValue(null)
     gatewayMocks.getCurrentModelConfig.mockResolvedValue({
       model: 'gpt-5.5',
@@ -953,8 +954,8 @@ describe('startup request deduplication', () => {
       await state.refreshAll({ includeSelectedThreadMessages: false, awaitAncillaryRefreshes: true })
       await state.refreshAll({ includeSelectedThreadMessages: false, awaitAncillaryRefreshes: true })
 
-      expect(gatewayMocks.getSkillsList).toHaveBeenCalledTimes(1)
-      expect(gatewayMocks.getSkillsList).toHaveBeenCalledWith(['/tmp/project'])
+      expect(gatewayMocks.getInstalledExtensions).toHaveBeenCalledTimes(1)
+      expect(gatewayMocks.getInstalledExtensions).toHaveBeenCalledWith(['/tmp/project'], false)
     } finally {
       nowSpy.mockRestore()
     }
@@ -968,7 +969,7 @@ describe('startup request deduplication', () => {
       nextCursor: null,
     })
     gatewayMocks.getAvailableCollaborationModes.mockResolvedValue([{ value: 'default', label: 'Default' }])
-    gatewayMocks.getSkillsList.mockResolvedValue([])
+    gatewayMocks.getInstalledExtensions.mockResolvedValue({ skills: [], plugins: [] })
     gatewayMocks.getAccountRateLimits.mockResolvedValue(null)
     gatewayMocks.getCurrentModelConfig.mockResolvedValue({
       model: 'gpt-5.5',
@@ -984,7 +985,7 @@ describe('startup request deduplication', () => {
       await state.refreshAll({ includeSelectedThreadMessages: false, awaitAncillaryRefreshes: true })
       await state.refreshAll({ includeSelectedThreadMessages: false, awaitAncillaryRefreshes: true })
 
-      expect(gatewayMocks.getSkillsList).toHaveBeenCalledTimes(1)
+      expect(gatewayMocks.getInstalledExtensions).toHaveBeenCalledTimes(1)
       expect(state.installedSkills.value).toEqual([])
     } finally {
       nowSpy.mockRestore()
@@ -1157,6 +1158,22 @@ describe('live error overlay', () => {
 })
 
 describe('provider model selection', () => {
+  it('uses the new-thread selection for speed, and restores the switch if the write fails', async () => {
+    installTestWindow()
+    const { modelCapabilities } = await import('../api/modelCapabilities')
+    modelCapabilities.latest = { efforts: ['medium'], defaultEffort: 'medium', fastTier: 'priority' }
+    try {
+      const state = useDesktopState()
+      state.setSelectedModelIdForThread('__new-thread__', 'latest')
+      gatewayMocks.setCodexSpeedMode.mockRejectedValueOnce(new Error('write failed'))
+      await state.updateSelectedSpeedMode('fast')
+      expect(gatewayMocks.setCodexSpeedMode).toHaveBeenCalledWith('fast', 'priority')
+      expect(state.selectedSpeedMode.value).toBe('standard')
+      await state.updateSelectedSpeedMode('fast')
+      expect(state.selectedSpeedMode.value).toBe('fast')
+    } finally { delete modelCapabilities.latest }
+  })
+
   it('does not overwrite a model chosen while catalog refresh is pending', async () => {
     installTestWindow()
     gatewayMocks.getCurrentModelConfig.mockResolvedValue({ model: 'muse-spark-1.3-contributor-free', providerId: 'opencode_zen', reasoningEffort: 'medium', speedMode: 'standard' })
@@ -1200,7 +1217,7 @@ describe('provider model selection', () => {
     })
     gatewayMocks.getThreadGroupsPage.mockResolvedValue({ groups: [], nextCursor: null })
     gatewayMocks.getAvailableCollaborationModes.mockResolvedValue([{ value: 'default', label: 'Default' }])
-    gatewayMocks.getSkillsList.mockResolvedValue([])
+    gatewayMocks.getInstalledExtensions.mockResolvedValue({ skills: [], plugins: [] })
     gatewayMocks.getAccountRateLimits.mockResolvedValue(null)
     gatewayMocks.getCurrentModelConfig.mockResolvedValue({
       model: 'big-pickle',
@@ -1244,7 +1261,7 @@ describe('provider model selection', () => {
     })
     gatewayMocks.getThreadGroupsPage.mockResolvedValue({ groups: [], nextCursor: null })
     gatewayMocks.getAvailableCollaborationModes.mockResolvedValue([{ value: 'default', label: 'Default' }])
-    gatewayMocks.getSkillsList.mockResolvedValue([])
+    gatewayMocks.getInstalledExtensions.mockResolvedValue({ skills: [], plugins: [] })
     gatewayMocks.getAccountRateLimits.mockResolvedValue(null)
     gatewayMocks.getCurrentModelConfig.mockResolvedValue({
       model: 'big-pickle',
@@ -1281,7 +1298,7 @@ describe('provider model selection', () => {
     })
     gatewayMocks.getThreadGroupsPage.mockResolvedValue({ groups: [], nextCursor: null })
     gatewayMocks.getAvailableCollaborationModes.mockResolvedValue([{ value: 'default', label: 'Default' }])
-    gatewayMocks.getSkillsList.mockResolvedValue([])
+    gatewayMocks.getInstalledExtensions.mockResolvedValue({ skills: [], plugins: [] })
     gatewayMocks.getAccountRateLimits.mockResolvedValue(null)
     gatewayMocks.getCurrentModelConfig.mockResolvedValue({
       model: 'gpt-5.5',
@@ -1313,7 +1330,7 @@ describe('provider model selection', () => {
     })
     gatewayMocks.getThreadGroupsPage.mockResolvedValue({ groups: [], nextCursor: null })
     gatewayMocks.getAvailableCollaborationModes.mockResolvedValue([{ value: 'default', label: 'Default' }])
-    gatewayMocks.getSkillsList.mockResolvedValue([])
+    gatewayMocks.getInstalledExtensions.mockResolvedValue({ skills: [], plugins: [] })
     gatewayMocks.getAccountRateLimits.mockResolvedValue(null)
     gatewayMocks.getCurrentModelConfig.mockResolvedValue({
       model: 'gpt-5.5',
@@ -1348,7 +1365,7 @@ describe('provider model selection', () => {
       nextCursor: null,
     })
     gatewayMocks.getAvailableCollaborationModes.mockResolvedValue([{ value: 'default', label: 'Default' }])
-    gatewayMocks.getSkillsList.mockResolvedValue([])
+    gatewayMocks.getInstalledExtensions.mockResolvedValue({ skills: [], plugins: [] })
     gatewayMocks.getAccountRateLimits.mockResolvedValue(null)
     gatewayMocks.getCurrentModelConfig.mockResolvedValue({
       model: 'gpt-5.4-mini',
@@ -1405,7 +1422,7 @@ describe('provider model selection', () => {
       nextCursor: null,
     })
     gatewayMocks.getAvailableCollaborationModes.mockResolvedValue([{ value: 'default', label: 'Default' }])
-    gatewayMocks.getSkillsList.mockResolvedValue([])
+    gatewayMocks.getInstalledExtensions.mockResolvedValue({ skills: [], plugins: [] })
     gatewayMocks.getAccountRateLimits.mockResolvedValue(null)
     gatewayMocks.getCurrentModelConfig.mockResolvedValue({
       model: 'gpt-5.4-mini',
@@ -1449,7 +1466,7 @@ describe('provider model selection', () => {
     installTestWindow()
     gatewayMocks.getThreadGroupsPage.mockResolvedValue({ groups: [], nextCursor: null })
     gatewayMocks.getAvailableCollaborationModes.mockResolvedValue([{ value: 'default', label: 'Default' }])
-    gatewayMocks.getSkillsList.mockResolvedValue([])
+    gatewayMocks.getInstalledExtensions.mockResolvedValue({ skills: [], plugins: [] })
     gatewayMocks.getAccountRateLimits.mockResolvedValue(null)
     gatewayMocks.getCurrentModelConfig.mockResolvedValue({
       model: 'gpt-5.5',
@@ -1495,6 +1512,7 @@ describe('provider model selection', () => {
       undefined,
       [],
       'default',
+      undefined,
     )
     expect(state.readModelIdForThread('codex-thread')).toBe('gpt-5.5')
     expect(state.messages.value.some((message) => (
@@ -1529,7 +1547,7 @@ describe('provider model selection', () => {
     })
     gatewayMocks.getThreadGroupsPage.mockResolvedValue({ groups: [], nextCursor: null })
     gatewayMocks.getAvailableCollaborationModes.mockResolvedValue([{ value: 'default', label: 'Default' }])
-    gatewayMocks.getSkillsList.mockResolvedValue([])
+    gatewayMocks.getInstalledExtensions.mockResolvedValue({ skills: [], plugins: [] })
     gatewayMocks.getAccountRateLimits.mockResolvedValue(null)
     gatewayMocks.getCurrentModelConfig.mockResolvedValue({
       model: 'gpt-5.4-mini',
@@ -1597,7 +1615,7 @@ describe('provider model selection', () => {
     installTestWindow()
     gatewayMocks.getThreadGroupsPage.mockResolvedValue({ groups: [], nextCursor: null })
     gatewayMocks.getAvailableCollaborationModes.mockResolvedValue([{ value: 'default', label: 'Default' }])
-    gatewayMocks.getSkillsList.mockResolvedValue([])
+    gatewayMocks.getInstalledExtensions.mockResolvedValue({ skills: [], plugins: [] })
     gatewayMocks.getAccountRateLimits.mockResolvedValue(null)
     gatewayMocks.getCurrentModelConfig.mockResolvedValue({
       model: 'gpt-5.5',
@@ -1651,7 +1669,7 @@ describe('provider model selection', () => {
     }
     gatewayMocks.getThreadGroupsPage.mockResolvedValue({ groups: [group], nextCursor: null })
     gatewayMocks.getAvailableCollaborationModes.mockResolvedValue([{ value: 'default', label: 'Default' }])
-    gatewayMocks.getSkillsList.mockResolvedValue([])
+    gatewayMocks.getInstalledExtensions.mockResolvedValue({ skills: [], plugins: [] })
     gatewayMocks.getAccountRateLimits.mockResolvedValue(null)
     gatewayMocks.getWorkspaceRootsState.mockResolvedValue({ order: ['/tmp/proj'], labels: {}, active: ['/tmp/proj'], projectOrder: [] })
     gatewayMocks.getThreadTitleCache.mockResolvedValue({ titles: {} })
@@ -1734,6 +1752,15 @@ describe('provider model selection', () => {
     })
     expect(state.messages.value.some((m) => m.id === 'a-live-1' && m.text === 'Hello world')).toBe(true)
 
+    // Healthy streaming does not need a second transcript download on every status check.
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const beforePoll = gatewayMocks.getThreadDetail.mock.calls.length
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6000)
+    try {
+      await state.syncThreadStatus()
+      expect(gatewayMocks.getThreadDetail).toHaveBeenCalledTimes(beforePoll)
+    } finally { now.mockRestore() }
+
     // Mid-turn transient read returning inProgress: false must NOT wipe live AI output
     gatewayMocks.getThreadDetail.mockResolvedValueOnce({
       model: 'gpt-5.4-mini',
@@ -1796,7 +1823,7 @@ describe('provider model selection', () => {
       nextCursor: null,
     })
     gatewayMocks.getAvailableCollaborationModes.mockResolvedValue([{ value: 'default', label: 'Default' }])
-    gatewayMocks.getSkillsList.mockResolvedValue([])
+    gatewayMocks.getInstalledExtensions.mockResolvedValue({ skills: [], plugins: [] })
     gatewayMocks.getAccountRateLimits.mockResolvedValue(null)
     gatewayMocks.getWorkspaceRootsState.mockResolvedValue({ order: ['/tmp/proj'], labels: {}, active: ['/tmp/proj'], projectOrder: [] })
     gatewayMocks.getThreadTitleCache.mockResolvedValue({ titles: {} })

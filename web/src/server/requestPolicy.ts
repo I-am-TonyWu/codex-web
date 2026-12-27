@@ -19,7 +19,7 @@ export function isRequestOriginAllowed(req: IncomingMessage): boolean {
 
 export const requestPolicy: RequestHandler = (req, res, next) => {
   const writes = !['GET', 'HEAD', 'OPTIONS'].includes(req.method)
-  if ((writes || req.path.startsWith('/codex-api/')) && !isRequestOriginAllowed(req)) {
+  if ((writes || req.path.startsWith('/codex-api/') || req.path.startsWith('/api/v2/')) && !isRequestOriginAllowed(req)) {
     res.status(403).json({ error: 'Request origin is not allowed.' }); return
   }
   if (writes && (req.path.startsWith('/codex-api/') || req.path === '/auth/login')) {

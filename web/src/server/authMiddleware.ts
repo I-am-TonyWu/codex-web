@@ -224,6 +224,7 @@ export function createAuthMiddleware(password: string): RequestHandler {
 export type AuthSession = {
   middleware: RequestHandler
   isRequestAuthorized: (req: IncomingMessage) => boolean
+  currentSessionToken: (req: IncomingMessage) => string | null
 }
 
 export function createAuthSession(password: string): AuthSession {
@@ -295,6 +296,11 @@ export function createAuthSession(password: string): AuthSession {
       failedLogin()
     }
 
+    if (req.path.startsWith('/api/v2/')) {
+      res.setHeader('Cache-Control', 'no-store')
+      res.status(401).json({ error: '请重新登录。' })
+      return
+    }
     // No valid session — serve login page
     res.setHeader('Content-Type', 'text/html; charset=utf-8')
     res.status(200).send(LOGIN_PAGE_HTML)
@@ -302,6 +308,10 @@ export function createAuthSession(password: string): AuthSession {
 
   return {
     middleware,
+    currentSessionToken: (req) => {
+      const token = parseCookies(req.headers.cookie)[TOKEN_COOKIE]
+      return token && (validTokens.get(token) ?? 0) > Date.now() ? token : null
+    },
     isRequestAuthorized: (req: IncomingMessage) => (
       isAuthorizedByRequestLike(req.socket.remoteAddress, req.headers.host, req.headers.cookie, validTokens)
     ),

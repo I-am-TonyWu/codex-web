@@ -6,6 +6,7 @@ import { createGzip, gzipSync } from 'node:zlib'
 import express, { type Express, type NextFunction, type Request, type Response } from 'express'
 import { createCodexBridgeMiddleware } from './codexAppServerBridge.js'
 import { createAuthSession } from './authMiddleware.js'
+import { serveHistoryCacheAccess } from './historyCacheAccess.js'
 import { createLocalFileRouter } from './localFileRoutes.js'
 import { requestPolicy } from './requestPolicy.js'
 import { attachNotificationsWebSocket } from './webSocket.js'
@@ -18,6 +19,10 @@ const GZIP_MIN_BYTES = 1024
 const COMPRESSIBLE_CONTENT_TYPE_REGEX = /^(?:text\/|application\/(?:json|javascript|ecmascript|xml|wasm)|image\/svg\+xml)/i
 
 export function acceptsGzip(acceptEncodingHeader: string | string[] | undefined): boolean {
+  return acceptsEncoding(acceptEncodingHeader, 'gzip')
+}
+
+function acceptsEncoding(acceptEncodingHeader: string | string[] | undefined, encoding: 'gzip' | 'br'): boolean {
   const header = Array.isArray(acceptEncodingHeader)
     ? acceptEncodingHeader.join(',')
     : (acceptEncodingHeader ?? '')
@@ -49,7 +54,7 @@ export function acceptsGzip(acceptEncodingHeader: string | string[] | undefined)
     }
     if (!validQ) continue
 
-    if (coding === 'gzip' || coding === 'x-gzip') {
+    if (coding === encoding || (encoding === 'gzip' && coding === 'x-gzip')) {
       explicitGzipQ = explicitGzipQ === null ? q : Math.max(explicitGzipQ, q)
     } else if (coding === '*') {
       wildcardQ = wildcardQ === null ? q : Math.max(wildcardQ, q)
@@ -115,7 +120,7 @@ export function gzipCompressionMiddleware(req: IncomingMessage, res: ServerRespo
     return
   }
   const url = req.url ?? ''
-  if (url === '/codex-api/events' || url.startsWith('/codex-api/events?')) {
+  if (['/codex-api/events', '/api/v2/events'].includes(url.split('?')[0]!)) {
     next()
     return
   }
@@ -288,9 +293,11 @@ const IMMUTABLE_ASSET_MIME_TYPES: Record<string, string> = {
 type CachedAssetEntry = {
   raw: Buffer
   gzip: Buffer | null
+  brotli: Buffer | null
   contentType: string
   etagRaw: string
   etagGzip: string
+  etagBrotli: string
   mtimeMs: number
   size: number
 }
@@ -373,15 +380,22 @@ export function createImmutableAssetsMiddleware(distDir: string): (req: Incoming
         next()
         return
       }
-      const compressed = raw.length >= 1024 ? gzipSync(raw, { level: 6 }) : null
+      const stored = (suffix: string) => {
+        try { return readFileSync(fullPath + suffix) } catch { return null }
+      }
+      const compressed = raw.length >= 1024 ? stored('.gz') ?? gzipSync(raw, { level: 6 }) : null
       const gzip = compressed && compressed.length < raw.length ? compressed : null
+      const encodedBrotli = stored('.br')
+      const brotli = encodedBrotli && encodedBrotli.length < raw.length ? encodedBrotli : null
       const baseTag = `"${stat.size.toString(16)}-${Math.trunc(stat.mtimeMs).toString(16)}"`
       entry = {
         raw,
         gzip,
+        brotli,
         contentType,
         etagRaw: baseTag,
         etagGzip: gzip ? `${baseTag.slice(0, -1)}-gz"` : baseTag,
+        etagBrotli: brotli ? `${baseTag.slice(0, -1)}-br"` : baseTag,
         mtimeMs: stat.mtimeMs,
         size: stat.size,
       }
@@ -397,8 +411,9 @@ export function createImmutableAssetsMiddleware(distDir: string): (req: Incoming
       cache.set(fullPath, entry)
     }
 
-    const useGzip = Boolean(entry.gzip) && acceptsGzip(req.headers['accept-encoding'])
-    const responseEtag = useGzip ? entry.etagGzip : entry.etagRaw
+    const encoding = entry.brotli && acceptsEncoding(req.headers['accept-encoding'], 'br') ? 'br'
+      : entry.gzip && acceptsGzip(req.headers['accept-encoding']) ? 'gzip' : null
+    const responseEtag = encoding === 'br' ? entry.etagBrotli : encoding === 'gzip' ? entry.etagGzip : entry.etagRaw
 
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable')
     res.setHeader('ETag', responseEtag)
@@ -410,10 +425,10 @@ export function createImmutableAssetsMiddleware(distDir: string): (req: Incoming
       return
     }
 
-    const payload = useGzip && entry.gzip ? entry.gzip : entry.raw
+    const payload = (encoding === 'br' ? entry.brotli : encoding === 'gzip' ? entry.gzip : entry.raw) ?? entry.raw
     res.setHeader('Content-Type', entry.contentType)
-    if (useGzip) {
-      res.setHeader('Content-Encoding', 'gzip')
+    if (encoding) {
+      res.setHeader('Content-Encoding', encoding)
     }
     res.setHeader('Content-Length', String(payload.length))
     res.statusCode = 200
@@ -439,8 +454,23 @@ export function createServer(options: ServerOptions = {}): ServerInstance {
   // 1. Auth middleware (if password is set)
   if (authSession) {
     app.use(authSession.middleware)
+    bridge.workspaceRead.setAuthorizer(authSession.isRequestAuthorized)
   }
+  app.get('/api/v2/history-cache/access', (req, res) => serveHistoryCacheAccess(req, res, authSession))
+  app.get('/api/v2/sidebar', async (req, res) => {
+    res.setHeader('Cache-Control', 'private, no-store')
+    const since = typeof req.query.since === 'string' && /^[a-f0-9]{64}$/.test(req.query.since) ? req.query.since : null
+    const force = req.query.force === '1'
+    try {
+      const result = await bridge.sidebarDirectory.read(since, req.query.fresh === '1' || force, force)
+      if (result) res.json(result)
+      else res.status(503).json({ error: 'Workspace directory unavailable' })
+    } catch {
+      res.status(503).json({ error: 'Workspace directory unavailable' })
+    }
+  })
 
+  app.use(bridge.workspaceRead.route)
   // 2. Bridge middleware for /codex-api/*
   app.use(bridge)
 
@@ -490,8 +520,13 @@ export function createServer(options: ServerOptions = {}): ServerInstance {
 
   return {
     app,
-    dispose: () => { for (const close of sockets) close(); sockets.clear(); bridge.dispose() },
+    dispose: () => { for (const close of sockets) close(); sockets.clear(); bridge.workspaceRead.close(); bridge.dispose() },
     attachWebSocket: (server: HttpServer) => {
+      if (authSession) {
+        const warm = setTimeout(() => void bridge.sidebarDirectory.warm(), 250)
+        warm.unref()
+        server.once('close', () => clearTimeout(warm))
+      }
       sockets.add(attachNotificationsWebSocket(server, bridge.subscribeNotifications, authSession?.isRequestAuthorized))
     },
   }

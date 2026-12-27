@@ -13,6 +13,8 @@ export function applyControlState(state: ControlState) {
 }
 let client: Client | null = null
 let registering: Promise<Client> | null = null
+let releaseIdentityLock: (() => void) | undefined
+const clientKey = 'codex-web.control-client.v1'
 const pendingKey = 'codex-web.pending-sends.v1'
 export const pendingSendByThreadId = reactive<Record<string, { id: string; fingerprint: string }>>({})
 let pendingLoaded = false
@@ -35,10 +37,41 @@ async function jsonResponse<T>(response: Response): Promise<T> {
   if (!response.ok || body?.error) throw new CodexApiError(extractErrorMessage(body, '会话控制连接失败，请刷新核对。'), { code: body?.error?.code === 'control_client_expired' ? 'control_client_expired' : 'control_conflict' })
   return body.data as T
 }
+function savedClient(): Client | null {
+  try {
+    const value = JSON.parse(sessionStorage.getItem(clientKey) ?? 'null') as Client | null
+    return value && /^[a-f0-9-]{36}$/i.test(value.id) && /^[a-f0-9]{64}$/i.test(value.key) ? value : null
+  } catch { return null }
+}
+function reserveIdentity(id: string): Promise<boolean> {
+  const locks = globalThis.navigator?.locks
+  if (!locks) return Promise.resolve(false)
+  // A duplicated tab can inherit sessionStorage. Only a single live document can use that identity.
+  return new Promise(resolve => {
+    void locks.request(clientKey + '.' + id, { ifAvailable: true }, lock => {
+      if (!lock) { resolve(false); return }
+      return new Promise<void>(release => {
+        releaseIdentityLock = release
+        resolve(true)
+      })
+    }).catch(() => resolve(false))
+  })
+}
+async function connectClient(): Promise<Client> {
+  const saved = savedClient()
+  if (saved && await reserveIdentity(saved.id)) return saved
+  const value = await jsonResponse<Client>(await fetch('/codex-api/control/register', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ label: /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) ? '手机网页' : '电脑网页' }),
+  }))
+  if (await reserveIdentity(value.id)) {
+    try { sessionStorage.setItem(clientKey, JSON.stringify({ id: value.id, key: value.key })) } catch { /* Keep the current document usable. */ }
+  }
+  return value
+}
 async function getClient() {
   if (client) return client
-  registering ??= fetch('/codex-api/control/register', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ label: /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) ? '手机网页' : '电脑网页' }) }).then(jsonResponse<Client>).then((value) => client = value).finally(() => { registering = null })
+  registering ??= connectClient().then(value => client = value).finally(() => { registering = null })
   return registering
 }
 export async function identityHeaders() {
@@ -48,6 +81,9 @@ export async function identityHeaders() {
 function invalidateClient(id: string) {
   if (client?.id !== id) return
   client = null
+  try { sessionStorage.removeItem(clientKey) } catch { /* Storage may be unavailable. */ }
+  releaseIdentityLock?.()
+  releaseIdentityLock = undefined
   for (const threadId of Object.keys(conversationStates)) delete conversationStates[threadId]
 }
 async function controlRead<T>(url: string): Promise<T> {
@@ -68,15 +104,22 @@ async function operation(route: string, threadId: string, extra: Record<string, 
   const headers = { 'Content-Type': 'application/json', ...await identityHeaders(), 'x-codex-control': JSON.stringify(state?.proof ?? null) }
   try {
     const result = await jsonResponse<ControlState>(await fetch('/codex-api/control/' + route, { method: 'POST', headers, keepalive: route === 'release', body: JSON.stringify({ threadId, ...extra }) }))
+    statusRequests.delete(threadId)
     return applyControlState(result)
   } catch (error) {
     if (error instanceof CodexApiError && error.code === 'control_client_expired') invalidateClient(headers['x-codex-client'])
     throw error
   }
 }
-export async function refreshControl(threadId: string) {
-  const state = await controlRead<ControlState>('/codex-api/control/state?threadId=' + encodeURIComponent(threadId))
-  return applyControlState(state)
+const statusRequests = new Map<string, Promise<ControlState>>()
+export function refreshControl(threadId: string) {
+  const pending = statusRequests.get(threadId)
+  if (pending) return pending
+  const request = controlRead<ControlState>('/codex-api/control/state?threadId=' + encodeURIComponent(threadId))
+    .then(applyControlState)
+    .finally(() => { if (statusRequests.get(threadId) === request) statusRequests.delete(threadId) })
+  statusRequests.set(threadId, request)
+  return request
 }
 export async function claimControl(threadId: string, takeover = false, stop = false, target?: StopTarget) {
   const state = stop ? conversationStates[threadId] : await refreshControl(threadId)
@@ -100,8 +143,12 @@ export async function recheckWriterControl(threadId: string) {
 }
 export async function mutationHeaders(threadId: string, acquire = true) {
   let state = await refreshControl(threadId)
-  if (!state.owner && acquire) state = await claimControl(threadId)
-  if (!state.proof) throw new CodexApiError('此对话由另一个网页控制。请点击“接管并检查写入”，草稿不会自动发送。', { code: 'control_conflict' })
+  if (!state.owner && acquire) state = await operation('claim', threadId, {
+    epoch: state.epoch, version: state.version, takeover: false, stop: false,
+  })
+  if (!state.proof) throw new CodexApiError(state.owner
+    ? '此对话由另一个网页控制。请点击“接管并检查写入”，草稿不会自动发送。'
+    : '当前对话的网页控制已过期。请重新连接后再操作，草稿不会自动发送。', { code: 'control_conflict' })
   return { ...await identityHeaders(), 'x-codex-control': JSON.stringify(state.proof) }
 }
 export function isControlledMutation(method: string) {

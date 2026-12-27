@@ -1,6 +1,6 @@
 # codex-web
 
-当前 Windows 托盘版本为 **1.8.0**。下载及详情见 [GitHub Release](https://github.com/I-am-TonyWu/codex-web/releases/tag/v1.8.0) 和 [更新记录](docs/CHANGELOG-1.8.0.md)。
+[**Codex Web 2.4.0**](https://github.com/I-am-TonyWu/codex-web/releases/tag/v2.4.0) · 托盘每两分钟检查桌面版本，空闲时自动重启旧版 Web 后台。无需计划任务或 PowerShell。
 
 [English](README.en.md) · **中文** · [全部历史版本](docs/RELEASES.md) · [GitHub Releases](https://github.com/I-am-TonyWu/codex-web/releases)
 
@@ -13,7 +13,7 @@
 
 ## 下载和系统要求
 
-本次版本相较上次公开版的[完整更新说明](docs/CHANGELOG-1.8.0.md)；跨主机搬迁见[迁移工具和步骤](migration/README.md)。Windows 沙箱问题见[沙箱修复说明](docs/WINDOWS-SANDBOX.md)。
+[更新说明](docs/CHANGELOG-2.4.0.md)。跨主机搬迁见 [迁移工具和步骤](migration/README.md)。Windows 沙箱见 [沙箱配置](docs/WINDOWS-SANDBOX.md)。
 
 - [下载 Windows x64 托盘程序](https://github.com/I-am-TonyWu/codex-web/releases/latest)。下载 `CodexWebTray.exe`，不要把 GitHub 自动生成的 Source code 压缩包当作安装程序。
 - Windows 10/11 x64、.NET Framework 4.8；需要已安装、登录并能正常工作的 Codex Windows 桌面客户端。
@@ -151,4 +151,4 @@ node package.cjs
 
 ## 许可证与致谢
 
-[MIT](LICENSE)。保留原项目作者 Pavel Voronin、Igor Levochkin 的版权声明；本仓库 Windows 托盘和定制修改由 I-am-TonyWu 项目维护。Node.js 及依赖许可证随运行包保留，GitHub 图标用于链接上游，不表示认可。详见 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES.md)。
+[MITNC-1.0](LICENSE) 适用于本项目的原创修改，禁止 Anthropic 等被排除方使用。上游 MIT 及第三方许可保持不变。保留原项目作者 Pavel Voronin、Igor Levochkin 的版权声明；本仓库 Windows 托盘和定制修改由 I-am-TonyWu 项目维护。Node.js 及依赖许可证随运行包保留，GitHub 图标用于链接上游，不表示认可。详见 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES.md)。

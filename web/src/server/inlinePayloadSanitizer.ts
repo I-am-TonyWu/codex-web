@@ -246,8 +246,12 @@ async function sanitizeInlineUserContentBlock(
     if (dataUrl) {
       const localUrl = await persistInlineDataUrlToLocalFile(dataUrl, `generated-image-${context.turnId}-${context.itemId}`)
       if (localUrl) {
+        const image = { ...record }
+        delete image.result
+        delete image.b64_json
+        delete image.image
         return {
-          ...record,
+          ...image,
           type: 'imageView',
           path: localUrl,
           imagePurpose: 'generated',

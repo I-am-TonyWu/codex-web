@@ -1,5 +1,5 @@
 <template>
-  <details class="activity-group" @toggle="expanded = ($event.target as HTMLDetailsElement).open">
+  <details class="activity-group" @toggle="setGroupOpen(($event.target as HTMLDetailsElement).open)">
     <summary class="activity-summary" :data-tone="status.tone">
       <IconTablerTerminal class="activity-icon" aria-hidden="true" />
       <span class="activity-label">{{ processSummary(messages) }}</span>
@@ -8,10 +8,14 @@
     </summary>
     <div v-if="expanded" class="activity-details">
       <template v-for="message in messages" :key="message.id">
-        <details v-if="message.commandExecution" class="activity-command">
+        <details v-if="message.commandExecution" class="activity-command"
+          @toggle="setCommandOpen(message.id, ($event.target as HTMLDetailsElement).open)">
           <summary>{{ commandAction(message.commandExecution.command) }}<span v-if="processStatus([message]).label"> · {{ processStatus([message]).label }}</span></summary>
-          <pre class="activity-code">{{ message.commandExecution.command }}</pre>
-          <pre v-if="message.commandExecution.aggregatedOutput" class="activity-code activity-output">{{ message.commandExecution.aggregatedOutput }}</pre>
+          <ThreadCommandDetails v-if="openCommands.has(message.id)" :message="message" :thread-id="threadId"
+            v-slot="{ command, output, status: detailStatus }">
+            <pre class="activity-code">{{ command }}</pre>
+            <pre v-if="output || detailStatus" class="activity-code activity-output">{{ output || detailStatus }}</pre>
+          </ThreadCommandDetails>
         </details>
         <div v-else-if="message.images?.length" class="activity-images">
           <p class="activity-image-label">查看了 {{ message.images.length }} 张图片</p>
@@ -28,10 +32,20 @@ import { computed, ref } from 'vue'
 import type { UiMessage } from '../../types/codex'
 import { commandAction, processStatus, processSummary } from '../../utils/conversationPresentation'
 import IconTablerTerminal from '../icons/IconTablerTerminal.vue'
-const props = defineProps<{ messages: UiMessage[] }>()
+import ThreadCommandDetails from './ThreadCommandDetails.vue'
+const props = defineProps<{ messages: UiMessage[]; threadId: string }>()
 const emit = defineEmits<{ openImage: [url: string]; resize: [] }>()
 const expanded = ref(false)
 const status = computed(() => processStatus(props.messages))
+const openCommands = ref(new Set<string>())
+function setGroupOpen(open: boolean) {
+  expanded.value = open
+  if (!open) openCommands.value.clear()
+}
+function setCommandOpen(id: string, open: boolean) {
+  if (open) openCommands.value.add(id)
+  else openCommands.value.delete(id)
+}
 </script>
 <style scoped>
 .activity-group { min-width: 0; color: var(--activity-muted, #64748b); font-size: 13px; line-height: 1.6; }

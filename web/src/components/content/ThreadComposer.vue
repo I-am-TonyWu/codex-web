@@ -244,29 +244,6 @@
             </div>
             <div class="thread-composer-attach-separator" />
             <button
-              v-if="isFastModeSupported"
-              class="thread-composer-attach-setting"
-              type="button"
-              role="switch"
-              :aria-checked="selectedSpeedMode === 'fast'"
-              :aria-label="`${t('Fast mode')} ${selectedSpeedMode === 'fast' ? t('enabled') : t('disabled')}`"
-              :disabled="isSpeedToggleDisabled"
-              @click="onToggleSpeedMode"
-            >
-              <span class="thread-composer-attach-setting-copy">
-                <span class="thread-composer-attach-setting-label">{{ t('Fast mode') }}</span>
-                <span class="thread-composer-attach-setting-description">{{ speedModeDescription }}</span>
-              </span>
-              <span
-                class="thread-composer-attach-switch"
-                :class="{
-                  'is-on': selectedSpeedMode === 'fast',
-                  'is-busy': isUpdatingSpeedMode,
-                  'is-disabled': isSpeedToggleDisabled,
-                }"
-              />
-            </button>
-            <button
               class="thread-composer-attach-setting"
               type="button"
               role="switch"
@@ -295,11 +272,36 @@
             :selected-prefix-icon="showFastModeModelIcon ? IconTablerBolt : null"
             :placeholder="t('Model')"
             open-direction="up"
-            :disabled="isComposerConfigDisabled || models.length === 0"
+            :disabled="isComposerConfigDisabled || isUpdatingSpeedMode"
             enable-search
             :search-placeholder="t('Search models...')"
+            @open="emit('refresh-models')"
             @update:model-value="onModelSelect"
-          />
+          >
+            <button
+              v-if="isFastModeSupported"
+              class="thread-composer-attach-setting"
+              type="button"
+              role="switch"
+              :aria-checked="selectedSpeedMode === 'fast'"
+              :aria-label="`${t('Fast mode')} ${selectedSpeedMode === 'fast' ? t('enabled') : t('disabled')}`"
+              :disabled="isSpeedToggleDisabled"
+              @click="onToggleSpeedMode"
+            >
+              <span class="thread-composer-attach-setting-copy">
+                <span class="thread-composer-attach-setting-label">{{ t('Fast mode') }}</span>
+                <span class="thread-composer-attach-setting-description">{{ speedModeDescription }}</span>
+              </span>
+              <span
+                class="thread-composer-attach-switch"
+                :class="{
+                  'is-on': selectedSpeedMode === 'fast',
+                  'is-busy': isUpdatingSpeedMode,
+                  'is-disabled': isSpeedToggleDisabled,
+                }"
+              />
+            </button>
+          </ComposerDropdown>
 
           <ComposerSearchDropdown
             class="thread-composer-control thread-composer-skills"
@@ -567,6 +569,7 @@ const emit = defineEmits<{
   'update:selected-speed-mode': [mode: SpeedMode]
   'edit-goal': []
   'refresh-extensions': []
+  'refresh-models': []
 }>()
 const { t } = useUiLanguage()
 
@@ -698,7 +701,7 @@ const modelOptions = computed(() =>
   props.models.map((modelId) => {
     const metadata = props.modelMetadata?.find(model => model.id === modelId)
     return {
-      value: modelId, label: formatModelLabel(modelId),
+      value: modelId, label: modelCapabilities[modelId]?.displayName || formatModelLabel(modelId),
       badge: metadata ? metadata.upstreamApi === 'responses' ? 'Responses' : metadata.upstreamApi === 'chat-completions' ? 'Chat' : 'Unknown API' : undefined,
       disabled: metadata?.supportsTools === false || metadata?.upstreamApi === 'unknown',
       description: metadata?.supportsTools === false ? 'Not compatible with agent tools' : metadata?.upstreamApi === 'unknown' ? 'No supported API route' : metadata ? 'Automatic routing · SDK-inferred, not access-tested' : undefined,
@@ -782,20 +785,21 @@ const standaloneFileAttachments = computed(() => {
 })
 const isInteractionDisabled = computed(() => props.disabled || !props.activeThreadId)
 const isComposerConfigDisabled = computed(() => props.disabled || !props.activeThreadId)
-const isFastModeSupported = computed(() => /^gpt-5\.(?:4|5)(?:$|-)/.test(props.selectedModel.trim()))
+const isFastModeSupported = computed(() => Boolean(modelCapabilities[props.selectedModel]?.fastTier))
 const showFastModeModelIcon = computed(() =>
   props.selectedSpeedMode === 'fast' && isFastModeSupported.value,
 )
 const isSpeedToggleDisabled = computed(() =>
-  isInteractionDisabled.value || props.isUpdatingSpeedMode === true,
+  isInteractionDisabled.value || controlReadOnly.value || props.isUpdatingSpeedMode === true,
 )
 const speedModeDescription = computed(() => {
   if (props.isUpdatingSpeedMode) {
     return t('Saving speed setting...')
   }
-  return props.selectedSpeedMode === 'fast'
-    ? t('About 1.5x faster, with credits used at 2x')
-    : t('Default speed with normal credit usage')
+  const description = modelCapabilities[props.selectedModel]?.fastDescription?.trim()
+  const speed = description?.match(/^([\d.]+)x speed(?:, increased usage)?$/i)
+  if (speed) return t('{speed}× speed · increased usage', { speed: speed[1] })
+  return description || t('Faster responses · increased usage')
 })
 const inProgressMode = computed<'steer' | 'queue'>(() =>
   props.inProgressSubmitMode === 'steer' ? 'steer' : 'queue',
@@ -2474,6 +2478,10 @@ watch(
   @apply bg-zinc-900 text-white hover:text-white;
 }
 
+.thread-composer-model .thread-composer-attach-setting {
+  border-top: 1px solid rgb(127 127 127 / 20%);
+  margin-top: 4px;
+}
 .thread-composer-attach-setting {
   @apply flex w-full items-center justify-between gap-3 rounded-lg border-0 bg-transparent px-3 py-2 text-left transition hover:bg-zinc-100 disabled:cursor-not-allowed disabled:text-zinc-400;
 }

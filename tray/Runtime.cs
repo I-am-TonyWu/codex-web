@@ -31,10 +31,13 @@ namespace CodexWebTray {
             }} catch { }
         }
         internal static string Extract() {
+            return Extract(Root);
+        }
+        internal static string Extract(string root) {
             var asm = Assembly.GetExecutingAssembly();
             string id;
             using (var r = new StreamReader(asm.GetManifestResourceStream("payload.id"))) id = r.ReadToEnd().Trim();
-            string releases = Path.Combine(Root, "releases");
+            string releases = Path.Combine(root, "releases");
             Directory.CreateDirectory(releases);
             string destination = Path.Combine(releases, id);
             string marker = Path.Combine(destination, ".complete");
@@ -63,25 +66,29 @@ namespace CodexWebTray {
         Job job;
         internal int ServicePid { get { try { return ServiceRunning ? service.Id : 0; } catch { return 0; } } }
         public bool ServiceRunning { get { try { return service != null && !service.HasExited; } catch { return false; } } }
-        public bool DesktopRunning() {
+        public bool DesktopRunning() { return DesktopPath() != null; }
+        private static string DesktopPath() { return DesktopPaths().FirstOrDefault(); }
+        internal static IEnumerable<string> DesktopPaths() {
+            var found = new List<string>();
             int session = Process.GetCurrentProcess().SessionId;
             foreach (string name in new [] { "ChatGPT", "Codex" }) {
                 foreach (var p in Process.GetProcessesByName(name)) using (p) {
                     try {
-                        if (p.SessionId == session && DesktopIdentity.Matches(name, p.MainModule.FileName)) return true;
+                        if (p.SessionId != session) continue;
+                        string path = p.MainModule.FileName;
+                        if (DesktopIdentity.Matches(name, path)) found.Add(path);
                     } catch (System.ComponentModel.Win32Exception) { }
                     catch (InvalidOperationException) { }
                 }
             }
-            return false;
+            return found;
         }
         public void Start() {
             Stop();
             if (IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Any(x => x.Port == 18923))
                 throw new IOException("端口 18923 已被占用，请先关闭旧版网页服务；不会停止其他程序。");
             if (Paths.Payload == null) Paths.Payload = Paths.Extract();
-            string codexRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OpenAI", "Codex", "bin");
-            string codex = Directory.Exists(codexRoot) ? Directory.GetDirectories(codexRoot).Select(x => Path.Combine(x, "codex.exe")).Where(File.Exists).OrderByDescending(File.GetLastWriteTimeUtc).FirstOrDefault() : null;
+            string codex = FindDesktopCodex();
             if (codex == null) throw new IOException("未找到已安装的 Codex，请先打开 Codex 桌面程序。");
             string home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
             if (!Directory.Exists(home)) throw new IOException("未找到 Codex 配置，请先完成桌面程序登录。");
@@ -112,6 +119,16 @@ namespace CodexWebTray {
                 service.StandardInput.WriteLine(new JavaScriptSerializer().Serialize(new { password = Secrets.Password(home) })); service.StandardInput.Flush();
                 Paths.Log("Started owned service PID " + service.Id);
             } catch { Stop(); throw; }
+        }
+        internal static string FindDesktopCodex() {
+            // Use the app's catalog and protocol version, even when bin still has an older CLI.
+            string desktop = DesktopPath();
+            if (desktop != null) {
+                string bundled = Path.Combine(Path.GetDirectoryName(desktop), "resources", "codex.exe");
+                if (File.Exists(bundled)) return bundled;
+            }
+            string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OpenAI", "Codex", "bin");
+            return Directory.Exists(root) ? Directory.GetDirectories(root).Select(x => Path.Combine(x, "codex.exe")).Where(File.Exists).OrderByDescending(File.GetLastWriteTimeUtc).FirstOrDefault() : null;
         }
         internal static void ConfigureProxy(ProcessStartInfo si) {
             using (var k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Internet Settings")) {

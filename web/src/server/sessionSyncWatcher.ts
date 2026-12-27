@@ -836,6 +836,8 @@ export class SessionSyncWatcher {
             continue
           }
           const rawType = readTrimmedStr(item.type)
+          const startedAtMs = payload.started_at_ms
+          const completedAtMs = payload.completed_at_ms
           if (rawType === 'UserMessage' || rawType === 'userMessage') {
             tracked.emittedCompletedIds.add(itemId)
             emit('item/completed', {
@@ -845,6 +847,8 @@ export class SessionSyncWatcher {
                 type: 'userMessage',
                 id: itemId,
                 content: normalizeUserMessageContent(item.content),
+                ...(typeof startedAtMs === 'number' ? { startedAtMs } : {}),
+                ...(typeof completedAtMs === 'number' ? { completedAtMs } : {}),
               },
               executionSource: 'desktop',
             })
@@ -881,6 +885,8 @@ export class SessionSyncWatcher {
                 type: 'agentMessage',
                 id: itemId,
                 text,
+                ...(typeof startedAtMs === 'number' ? { startedAtMs } : {}),
+                ...(typeof completedAtMs === 'number' ? { completedAtMs } : {}),
                 ...(phase ? { phase } : {}),
               },
               executionSource: 'desktop',

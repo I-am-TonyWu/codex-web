@@ -20,6 +20,8 @@ async function request(route: string, body?: unknown, headers: Record<string, st
 const fakeCli = String.raw`
 const fs=require('node:fs'), path=require('node:path'), rl=require('node:readline');
 const home=process.env.CODEX_HOME;
+const config=fs.readFileSync(path.join(home,'config.toml'),'utf8');
+const models=config.includes('model_catalog_json') ? JSON.parse(fs.readFileSync(path.join(home,'cc-switch-model-catalog.json'),'utf8')).models : [];
 const record=value=>fs.appendFileSync(path.join(home,'rpc-audit.jsonl'),JSON.stringify(value)+'\n');
 record({args:process.argv.slice(2)});
 rl.createInterface({input:process.stdin}).on('line',line=>{
@@ -39,7 +41,7 @@ rl.createInterface({input:process.stdin}).on('line',line=>{
    fs.writeFileSync(path.join(home,'membership.json'),JSON.stringify(msg.params.projectId||null));
  }
  if(msg.method==='thread/read') result={thread:{id:msg.params.threadId,status:{type:msg.params.threadId==='busy-thread'?'active':'idle'},projectId:fs.existsSync(path.join(home,'membership.json'))?JSON.parse(fs.readFileSync(path.join(home,'membership.json'),'utf8')):null}};
- if(msg.method==='model/list') result={data:[{id:'host-model',model:'host-model'}]};
+ if(msg.method==='model/list') result={data:[{id:'host-model',model:'host-model'},...models.map(m=>({id:m.slug,model:m.slug}))]};
  if(msg.method==='account/rateLimits/read') result={rateLimits:{primary:{usedPercent:10,windowDurationMins:300,resetsAt:123},secondary:null,credits:null,planType:'plus'}};
  process.stdout.write(JSON.stringify({id:msg.id,result})+'\n');
 });
@@ -69,6 +71,29 @@ afterEach(async () => {
 })
 
 describe('connection-only remote service', () => {
+  it('reloads CC Switch catalog changes only while idle', async () => {
+    const list = () => request('/codex-api/rpc', { method: 'model/list', params: {} })
+    const starts = async () => (await readFile(join(home, 'rpc-audit.jsonl'), 'utf8')).trim().split('\n').filter(line => JSON.parse(line).args).length
+    await list()
+    const catalog = join(home, 'cc-switch-model-catalog.json')
+    await writeFile(catalog, '{"models":[]}')
+    await writeFile(join(home, 'config.toml'), "model_catalog_json = '" + catalog + "'\n" + originalConfig)
+    await writeFile(join(home, 'busy'), '1')
+    await list()
+    expect(await starts()).toBe(1)
+    await rm(join(home, 'busy'))
+    await list()
+    await list()
+    expect(await starts()).toBe(2)
+    await writeFile(catalog, '{"models":[{"slug":"ccs-deepseek/deepseek-flash"}]}')
+    expect((await list()).body.result.data[1].id).toBe('ccs-deepseek/deepseek-flash')
+    expect(await starts()).toBe(3)
+    await writeFile(join(home, 'config.toml'), originalConfig)
+    expect((await list()).body.result.data.map((row: { id: string }) => row.id)).toEqual(['host-model'])
+    await list()
+    expect(await starts()).toBe(4)
+  })
+
   it('records a rejected receipt when the executor cannot initialize before turn submission', async () => {
     const registered=(await request('/codex-api/control/register',{label:'fixture'})).body.data
     const identity={'x-codex-client':registered.id,'x-codex-client-key':registered.key}

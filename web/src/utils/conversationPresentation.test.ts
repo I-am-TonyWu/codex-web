@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { UiMessage } from '../types/codex'
-import { commandAction, groupProcessMessages, processStatus, processSummary, taskPresentation } from './conversationPresentation'
+import { commandAction, groupCompletedTurnActivity, groupProcessMessages, processStatus, processSummary, taskPresentation } from './conversationPresentation'
 
 const command = (id: string, status: 'completed' | 'failed' | 'inProgress' = 'completed', turnId = 'turn-1'): UiMessage => ({
   id, turnId, role: 'system', text: 'private command', messageType: 'commandExecution',
@@ -10,6 +10,31 @@ const image: UiMessage = { id: 'image', turnId: 'turn-1', role: 'assistant', tex
 const narration: UiMessage = { id: 'narration', role: 'assistant', text: '正在核对内容。', turnId: 'turn-1', messageType: 'agentMessage' }
 
 describe('conversation presentation', () => {
+  it('folds completed commentary and tools while keeping the final answer and user message visible', () => {
+    const messages: UiMessage[] = [
+      { id: 'prompt', role: 'user', text: 'Prompt', turnId: 'turn-1' },
+      { ...narration, phase: 'commentary' },
+      command('tool'),
+      { ...image, messageType: 'imageGeneration' },
+      { ...narration, id: 'answer', phase: 'final_answer' },
+    ]
+    for (const turnStatus of ['inProgress', 'failed', 'interrupted'] as const) {
+      expect(groupCompletedTurnActivity(messages.map(message => ({ ...message, turnStatus }))).activityByAnchor.size).toBe(0)
+    }
+    const { activityByAnchor, hiddenIds } = groupCompletedTurnActivity(
+      messages.map(message => ({ ...message, turnStatus: 'completed', turnDurationMs: 2100 })),
+    )
+    expect([...activityByAnchor.keys()]).toEqual(['narration'])
+    expect(activityByAnchor.get('narration')?.durationMs).toBe(2100)
+    expect(activityByAnchor.get('narration')?.messages.map(message => message.id)).toEqual(['narration', 'tool'])
+    expect([...hiddenIds]).toEqual(['tool'])
+  })
+  it('keeps the last unclassified reply visible in older completed turns', () => {
+    const stop = { ...narration, id: 'legacy-answer', turnStatus: 'completed' as const }
+    const { activityByAnchor, hiddenIds } = groupCompletedTurnActivity([narration, command('tool'), stop])
+    expect(activityByAnchor.get('narration')?.messages.map(message => message.id)).toEqual(['narration', 'tool'])
+    expect(hiddenIds.has(stop.id)).toBe(false)
+  })
   it('groups images with commands without crossing narration or a turn boundary', () => {
     const groups = groupProcessMessages([command('1'), image, narration, command('2'), command('3', 'completed', 'turn-2')])
     expect([...groups.keys()]).toEqual(['1', '2', '3'])

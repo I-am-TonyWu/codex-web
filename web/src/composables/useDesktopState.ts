@@ -1,7 +1,11 @@
+import { formatTurnDuration } from '../utils/conversationPresentation'
 import { compareThreadRecency } from '../utils/threadRecency'
 import { conversationStates, recheckWriterControl, refreshControl, pendingSendByThreadId, checkPendingSend } from '../api/conversationControl'
 import type { ZenModelMetadata } from '../types/zenModels'
-import { computed, ref, watch } from 'vue'
+import { modelCapabilities, type TurnTier } from '../api/modelCapabilities'
+import { historyCacheEnabled } from '../api/historyCache'
+import { supportsSidebarDirectory } from '../api/sidebarDirectory'
+import { computed, ref, shallowRef, watch } from 'vue'
 import {
 
   archiveThread,
@@ -12,9 +16,7 @@ import {
   getAvailableModelIds,
   getCurrentModelConfig,
   getPendingServerRequests,
-  getSkillsList,
-  getInstalledPlugins,
-  getExtensions,
+  getInstalledExtensions,
   type DirectoryPluginSummary,
   getThreadDetail,
   getOlderThreadMessages,
@@ -25,6 +27,7 @@ import {
   revertThreadFileChanges,
   rollbackThread,
   getThreadGroupsPage,
+  getWorkspaceSidebar,
   getThreadQueueState,
   getWorkspaceRootsState,
   mutateLocalProject,
@@ -47,6 +50,7 @@ import {
   type SkillInfo,
   type ThreadQueueState,
   type WorkspaceRootsState,
+  type WorkspaceSidebar,
 } from '../api/codexGateway'
 import { CodexApiError, isThreadWriterConflict, THREAD_WRITER_CONFLICT_MESSAGE } from '../api/codexErrors'
 import { normalizeFileChangeStatus, toUiFileChanges } from '../api/normalizers/v2'
@@ -117,11 +121,6 @@ function toOptimisticThreadTitle(message: string): string {
   return firstLine.slice(0, 80)
 }
 
-function toForkedThreadTitle(title: string): string {
-  const normalizedTitle = title.trim() || 'Untitled thread'
-  return /^fork:\s+/iu.test(normalizedTitle) ? normalizedTitle : `Fork: ${normalizedTitle}`
-}
-
 const READ_STATE_STORAGE_KEY = 'codex-web-local.thread-read-state.v1'
 const UNREAD_CUTOFF_STORAGE_KEY = 'codex-web-local.thread-unread-cutoff.v1'
 const THREAD_TOKEN_USAGE_STORAGE_KEY = 'codex-web-local.thread-token-usage.v1'
@@ -138,6 +137,7 @@ const NEW_THREAD_PROVIDER_MODEL_CONTEXT_PREFIX = '__new-thread-provider__::'
 const EVENT_SYNC_DEBOUNCE_MS = 220
 const BACKGROUND_THREAD_PAGINATION_DELAY_MS = 10_000
 const THREAD_STATUS_SYNC_INTERVAL_MS = 5000
+const IDLE_STATUS_SYNC_INTERVAL_MS = 12_000
 const STREAM_PROTECTION_TTL_MS = 12_000
 const RATE_LIMIT_REFRESH_DEBOUNCE_MS = 500
 const TURN_START_FOLLOW_UP_SYNC_DELAY_MS = 3000
@@ -146,7 +146,6 @@ const RECENT_THREAD_LIST_LOAD_REUSE_MS = 2000
 const RECENT_SKILLS_LOAD_REUSE_MS = 2000
 const REASONING_EFFORT_OPTIONS: ReasoningEffort[] = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']
 const GLOBAL_SERVER_REQUEST_SCOPE = '__global__'
-const MODEL_FALLBACK_ID = 'gpt-5.4-mini'
 const OPENCODE_ZEN_DEFAULT_MODEL = 'muse-spark-1.3-contributor-free'
 const CODEX_CLI_MISSING_MESSAGE = 'Codex CLI not found. Install @openai/codex or set CODEXUI_CODEX_COMMAND.'
 type SelectThreadResult = 'ok' | 'not-found' | 'error'
@@ -677,6 +676,7 @@ function areMessageFieldsEqual(first: UiMessage, second: UiMessage): boolean {
     first.id === second.id &&
     first.role === second.role &&
     first.text === second.text &&
+    first.timestampMs === second.timestampMs &&
     areStringArraysEqual(first.images, second.images) &&
     areUiFileChangesEqual(first.fileChanges, second.fileChanges) &&
     first.fileChangeStatus === second.fileChangeStatus &&
@@ -688,6 +688,8 @@ function areMessageFieldsEqual(first: UiMessage, second: UiMessage): boolean {
     first.turnId === second.turnId &&
     first.turnIndex === second.turnIndex &&
     first.turnStatus === second.turnStatus &&
+    first.turnDurationMs === second.turnDurationMs &&
+    first.phase === second.phase &&
     first.isAutomationRun === second.isAutomationRun &&
     first.automationDisplayName === second.automationDisplayName
   )
@@ -879,30 +881,6 @@ function parseIsoTimestamp(value: string): number | null {
   return Number.isNaN(ms) ? null : ms
 }
 
-function formatTurnDuration(durationMs: number): string {
-  if (!Number.isFinite(durationMs) || durationMs <= 0) {
-    return '<1s'
-  }
-
-  const totalSeconds = Math.max(1, Math.round(durationMs / 1000))
-  const hours = Math.floor(totalSeconds / 3600)
-  const minutes = Math.floor((totalSeconds % 3600) / 60)
-  const seconds = totalSeconds % 60
-  const parts: string[] = []
-
-  if (hours > 0) {
-    parts.push(`${hours}h`)
-  }
-
-  if (minutes > 0 || hours > 0) {
-    parts.push(`${minutes}m`)
-  }
-
-  const displaySeconds = seconds > 0 || parts.length === 0 ? seconds : 0
-  parts.push(`${displaySeconds}s`)
-  return parts.join(' ')
-}
-
 function areTurnSummariesEqual(first?: TurnSummaryState, second?: TurnSummaryState): boolean {
   if (!first && !second) return true
   if (!first || !second) return false
@@ -928,6 +906,7 @@ function buildTurnSummaryMessage(summary: TurnSummaryState): UiMessage {
     messageType: WORKED_MESSAGE_TYPE,
     turnId: summary.turnId,
     turnStatus: summary.status,
+    turnDurationMs: summary.durationMs,
   }
 }
 
@@ -987,6 +966,7 @@ export function useDesktopState() {
   const sourceGroups = ref<UiProjectGroup[]>([])
   const selectedThreadId = ref(loadSelectedThreadId())
   const persistedMessagesByThreadId = ref<Record<string, UiMessage[]>>({})
+  const historyCachePreview = shallowRef<{ threadId: string; messages: UiMessage[] }>()
   const livePlanMessagesByThreadId = ref<Record<string, UiMessage[]>>({})
   const liveAgentMessagesByThreadId = ref<Record<string, UiMessage[]>>({})
   const liveReasoningTextByThreadId = ref<Record<string, string>>({})
@@ -995,6 +975,8 @@ export function useDesktopState() {
   const inProgressById = ref<Record<string, boolean>>({})
   type FileAttachment = { label: string; path: string; fsPath: string }
   type QueuedMessage = {
+    model?: string
+    serviceTier?: TurnTier
     id: string
     text: string
     imageUrls: string[]
@@ -1066,7 +1048,8 @@ export function useDesktopState() {
   const accountRateLimitSnapshots = ref<UiRateLimitSnapshot[]>([])
 
   const isLoadingThreads = ref(false)
-  const isLoadingMessages = ref(false)
+  const loadingMessageThreads = ref<Record<string, true>>({})
+  const isLoadingMessages = computed(() => loadingMessageThreads.value[selectedThreadId.value] === true)
   const isThreadListFullyLoaded = ref(false)
   const isSendingMessage = ref(false)
   const steeringQueueMessageId = ref('')
@@ -1120,7 +1103,7 @@ export function useDesktopState() {
   const delayedTurnSyncTimerByThreadId = new Map<string, number>()
   let loadThreadsPromise: Promise<void> | null = null
   const loadMessagePromiseByThreadId = new Map<string, Promise<void>>()
-  let refreshSkillsPromise: Promise<void> | null = null
+  let skillsRequest: { key: string; promise: Promise<void> } | null = null
   let lastThreadListLoadAt = 0
   let hasLoadedSkills = false
   let lastSkillsLoadAt = 0
@@ -1140,6 +1123,11 @@ export function useDesktopState() {
   let hasLoadedAllThreadPages = false
   let loadedThreadListGroups: UiProjectGroup[] = []
   let loadedThreadListRootsState: WorkspaceRootsState | null = null
+  let sidebarRevision = ''
+  let sidebarFirstPageIds = new Set<string>()
+  let sidebarFirstCursor: string | null | undefined
+  let sidebarRefreshTimer: number | undefined
+  let sidebarLoadVersion = 0
   let hasHydratedWorkspaceRootsState = false
   let activeReasoningItemId = ''
   let shouldAutoScrollOnNextAgentEvent = false
@@ -1331,7 +1319,7 @@ export function useDesktopState() {
       }
       selectedModelIdByContext.value = nextModelMap
     }
-    if (threadId.trim() === selectedThreadId.value) {
+    if (contextId === toThreadContextId(selectedThreadId.value)) {
       selectedModelId.value = readModelIdForThread(selectedThreadId.value)
       ensureAvailableModelIds(selectedModelId.value)
     } else {
@@ -1449,11 +1437,11 @@ export function useDesktopState() {
 
   async function applyFallbackModelSelection(threadId: string = selectedThreadId.value): Promise<void> {
     if (threadId.trim()) {
-      setThreadModelId(threadId, MODEL_FALLBACK_ID)
+      setThreadModelId(threadId, fallbackModelId)
     } else {
-      setSelectedModelId(MODEL_FALLBACK_ID)
+      setSelectedModelId(fallbackModelId)
     }
-    ensureAvailableModelIds(MODEL_FALLBACK_ID)
+    ensureAvailableModelIds(fallbackModelId)
   }
 
   function setPendingTurnRequest(threadId: string, request: PendingTurnRequest): void {
@@ -1473,7 +1461,7 @@ export function useDesktopState() {
   async function retryPendingTurnWithFallback(threadId: string): Promise<void> {
     if (fallbackRetryInFlightThreadIds.has(threadId)) return
     const pending = pendingTurnRequestByThreadId.value[threadId]
-    if (!pending || pending.fallbackRetried) return
+    if (!pending || pending.fallbackRetried || !fallbackModelId) return
 
     fallbackRetryInFlightThreadIds.add(threadId)
     setPendingTurnRequest(threadId, {
@@ -1501,7 +1489,7 @@ export function useDesktopState() {
       setTurnSummaryForThread(threadId, null)
       setTurnActivityForThread(threadId, {
         label: 'Thinking',
-        details: buildPendingTurnDetails(MODEL_FALLBACK_ID, pending.effort, pending.collaborationMode),
+        details: buildPendingTurnDetails(fallbackModelId, pending.effort, pending.collaborationMode),
       })
       setThreadInProgress(threadId, true)
 
@@ -1524,11 +1512,12 @@ export function useDesktopState() {
         threadId,
         pending.text,
         pending.imageUrls,
-        MODEL_FALLBACK_ID,
+        fallbackModelId,
         pending.effort || undefined,
         pending.skills.length > 0 ? pending.skills : undefined,
         pending.fileAttachments,
         pending.collaborationMode,
+        turnTier(fallbackModelId),
       )
 
       scheduleRateLimitRefresh()
@@ -1552,19 +1541,28 @@ export function useDesktopState() {
     selectedReasoningEffort.value = effort
   }
 
+  function turnTier(model: string): TurnTier | undefined {
+    const capability = modelCapabilities[model]
+    if (!capability) return undefined
+    return selectedSpeedMode.value === 'fast' && capability.fastTier ? capability.fastTier : 'default'
+  }
+
   async function updateSelectedSpeedMode(mode: SpeedMode): Promise<void> {
     const nextMode: SpeedMode = mode === 'fast' ? 'fast' : 'standard'
     if (isUpdatingSpeedMode.value || selectedSpeedMode.value === nextMode) {
       return
     }
 
+    const tier = modelCapabilities[selectedModelId.value]?.fastTier
+    if (nextMode === 'fast' && !tier) return
     const previousMode = selectedSpeedMode.value
+    modelRefreshGeneration++
     selectedSpeedMode.value = nextMode
     isUpdatingSpeedMode.value = true
     error.value = ''
 
     try {
-      await setCodexSpeedMode(nextMode)
+      await setCodexSpeedMode(nextMode, tier)
     } catch (unknownError) {
       selectedSpeedMode.value = previousMode
       error.value = unknownError instanceof Error ? unknownError.message : 'Failed to update Fast mode'
@@ -1593,13 +1591,26 @@ export function useDesktopState() {
     const modelLabel = modelId.trim() || 'default'
     const effortLabel = effort || 'default'
     const modeLabel = collaborationMode === 'plan' ? 'Plan' : 'Default'
-    const speedLabel = selectedSpeedMode.value === 'fast' ? 'Fast' : 'Standard'
+    const speedLabel = selectedSpeedMode.value === 'fast' && modelCapabilities[modelId]?.fastTier ? 'Fast' : 'Standard'
     return [`Mode: ${modeLabel}`, `Model: ${modelLabel}`, `Thinking: ${effortLabel}`, `Speed: ${speedLabel}`]
   }
 
   let modelRefreshGeneration = 0
+  let lastCatalogAt = 0
+  let lastCatalogProvider = ''
+  let configuredModelId = ''
+  let fallbackModelId = ''
 
-  async function refreshModelPreferences(options?: { providerChanged?: boolean; includeProviderModels?: boolean }): Promise<void> {
+  async function refreshModelPreferences(options?: { providerChanged?: boolean; includeProviderModels?: boolean; reuse?: boolean }): Promise<void> {
+    if (isUpdatingSpeedMode.value) return
+    if (options?.reuse && lastCatalogProvider === readProviderIdForThread(selectedThreadId.value)
+      && Date.now() - lastCatalogAt < 30_000 && availableModelIds.value.length) {
+      const model = readModelIdForThread(selectedThreadId.value)
+      if (!availableModelIds.value.includes(model)) {
+        setSelectedModelId(availableModelIds.value.includes(configuredModelId) ? configuredModelId : availableModelIds.value[0]!)
+      }
+      return
+    }
     const generation = ++modelRefreshGeneration
     const refreshThreadId = selectedThreadId.value
     codexCliMissingError.value = ''
@@ -1613,7 +1624,7 @@ export function useDesktopState() {
       const isProviderBacked = targetProviderId !== 'codex'
       let metadata: ZenModelMetadata[] = []
       const modelIds = await getAvailableModelIds({
-        includeProviderModels: isProviderBacked || options?.includeProviderModels !== false,
+        includeProviderModels: isProviderBacked || (normalizedProviderId !== 'codex' && options?.includeProviderModels !== false),
         requireProviderModels: isProviderBacked,
         providerId: isProviderBacked ? targetProviderId : undefined,
         onMetadata: models => { metadata = models },
@@ -1636,6 +1647,11 @@ export function useDesktopState() {
         nextModelIds.push(normalizedConfiguredModelId)
       }
       availableModelIds.value = nextModelIds
+      lastCatalogAt = Date.now()
+      lastCatalogProvider = targetProviderId
+      configuredModelId = normalizedConfiguredModelId
+      fallbackModelId = isProviderBacked ? '' : modelIds.find(id => modelCapabilities[id]?.isDefault)
+        || (modelIds.includes(configuredModelId) ? configuredModelId : modelIds[0]) || ''
 
       const currentModelInNewList = normalizedSelectedModelId && modelIds.includes(normalizedSelectedModelId)
       if (!normalizedSelectedModelId || !currentModelInNewList || (options?.providerChanged && !selectedThreadId.value)) {
@@ -1997,9 +2013,15 @@ export function useDesktopState() {
     const currentValue = inProgressById.value[threadId] === true
     if (currentValue === nextInProgress) return
     if (nextInProgress) {
+      const wasIdle = !hasActiveInProgressThreads()
       inProgressById.value = {
         ...inProgressById.value,
         [threadId]: true,
+      }
+      if (wasIdle && threadStatusSyncTimer !== null && supportsSidebarDirectory()) {
+        window.clearTimeout(threadStatusSyncTimer)
+        threadStatusSyncTimer = null
+        scheduleThreadStatusSync()
       }
     } else {
       inProgressById.value = omitKey(inProgressById.value, threadId)
@@ -2216,6 +2238,7 @@ export function useDesktopState() {
       id: messageId,
       role: 'user',
       text,
+      timestampMs: Date.now(),
       images: imageUrls.length > 0 ? [...imageUrls] : undefined,
       skills: skills.length > 0 ? skills.map((skill) => ({ name: skill.name, path: skill.path })) : undefined,
       fileAttachments: fileAttachments.length > 0 ? fileAttachments.map((file) => ({ ...file })) : undefined,
@@ -3205,6 +3228,7 @@ export function useDesktopState() {
       id,
       role: 'user',
       text,
+      timestampMs: readNumber(item.startedAtMs) ?? readNumber(item.completedAtMs) ?? readNumber(Date.parse(notification.atIso)) ?? undefined,
       messageType: 'userMessage',
     }
   }
@@ -3238,7 +3262,10 @@ export function useDesktopState() {
         id,
         role: 'assistant',
         text,
+        timestampMs: readNumber(item.completedAtMs) ?? readNumber(item.startedAtMs) ?? readNumber(Date.parse(notification.atIso)) ?? undefined,
         messageType: 'agentMessage.live',
+        turnId: readString(params.turnId) || undefined,
+        phase: item.phase === 'commentary' || item.phase === 'final_answer' ? item.phase : undefined,
       }
     }
 
@@ -3460,8 +3487,9 @@ export function useDesktopState() {
       return
     }
 
-    if (notification.method === 'account/rateLimits/updated') {
-      scheduleRateLimitRefresh()
+    if (notification.method === 'skills/changed') {
+      if (typeof document === 'undefined' || !document.hidden) void refreshSkills({ force: true })
+      return
     }
 
     if (notification.method === 'thread/name/updated') {
@@ -3476,7 +3504,13 @@ export function useDesktopState() {
     }
 
     if (notification.method === 'account/rateLimits/updated') {
-      setCodexRateLimit(pickCodexRateLimitSnapshot(notification.params))
+      const snapshot = pickCodexRateLimitSnapshot(notification.params)
+      if (snapshot) {
+        setCodexRateLimit(snapshot)
+        accountRateLimitSnapshots.value = [snapshot]
+      } else {
+        scheduleRateLimitRefresh()
+      }
       return
     }
 
@@ -3567,7 +3601,7 @@ export function useDesktopState() {
     const shouldRetryWithFallback =
       Boolean(completedThreadId) &&
       Boolean(turnErrorMessage) &&
-      completedThreadModelId !== MODEL_FALLBACK_ID &&
+      Boolean(fallbackModelId) && completedThreadModelId !== fallbackModelId &&
       isUnsupportedChatGptModelError(new Error(turnErrorMessage))
     if (completedTurn) {
       const pendingTurnRequest = pendingTurnRequestByThreadId.value[completedTurn.threadId]
@@ -3627,7 +3661,7 @@ export function useDesktopState() {
         })
       }
       error.value = notificationErrorState.message
-      if (errorThreadModelId !== MODEL_FALLBACK_ID && isUnsupportedChatGptModelError(new Error(notificationErrorState.message))) {
+      if (fallbackModelId && errorThreadModelId !== fallbackModelId && isUnsupportedChatGptModelError(new Error(notificationErrorState.message))) {
         if (errorThreadId) {
           void retryPendingTurnWithFallback(errorThreadId)
         } else {
@@ -3673,6 +3707,7 @@ export function useDesktopState() {
             ...next[optimisticIdx],
             id: completedUserMessage.id,
             messageType: 'userMessage',
+            timestampMs: completedUserMessage.timestampMs ?? next[optimisticIdx].timestampMs,
           }
           setPersistedMessagesForThread(notificationThreadId, next)
         } else {
@@ -3694,6 +3729,7 @@ export function useDesktopState() {
           id: startedAgentMessage.messageId,
           role: 'assistant',
           text: startedAgentMessage.initialText,
+          timestampMs: readNumber(Date.parse(notification.atIso)) ?? undefined,
           messageType: 'agentMessage.live',
         })
       }
@@ -3710,6 +3746,7 @@ export function useDesktopState() {
         id: liveAgentMessageDelta.messageId,
         role: 'assistant',
         text: nextText,
+        timestampMs: existing?.timestampMs ?? readNumber(Date.parse(notification.atIso)) ?? undefined,
         messageType: 'agentMessage.live',
       })
     }
@@ -4052,16 +4089,20 @@ export function useDesktopState() {
           path: attachment.path,
           fsPath: attachment.fsPath,
         })),
+        model: message.model,
+        serviceTier: message.serviceTier,
         collaborationMode: message.collaborationMode,
       }))
     }
     return next
   }
 
-  function persistQueueState(): void {
+  function persistQueueState(acquireForThreadId?: string): void {
     queueWriteRevision++
     const snapshot = normalizeQueueStateForPersistence(queuedMessagesByThreadId.value)
-    queueSavePromise = queueSavePromise.catch(() => {}).then(() => setThreadQueueState(snapshot))
+    queueSavePromise = queueSavePromise.catch(() => {}).then(() => acquireForThreadId
+      ? setThreadQueueState(snapshot, acquireForThreadId)
+      : setThreadQueueState(snapshot))
     void queueSavePromise.catch((failure) => {
       error.value = failure instanceof Error ? failure.message : '队列保存失败，请核对控制权。'
     })
@@ -4139,17 +4180,19 @@ export function useDesktopState() {
 
     threadListBackgroundTimer = window.setTimeout(() => {
       threadListBackgroundTimer = null
-      if (!threadListNextCursor || hasActiveInProgressThreads()) return
+      if (!threadListNextCursor || hasActiveInProgressThreads() || (typeof document !== 'undefined' && document.hidden)) return
       void loadRemainingThreadPages(loadedThreadListRootsState)
     }, BACKGROUND_THREAD_PAGINATION_DELAY_MS)
   }
 
   async function loadRemainingThreadPages(rootsState: WorkspaceRootsState | null): Promise<void> {
     if (isLoadingRemainingThreadPages || !threadListNextCursor || hasActiveInProgressThreads()) return
+    const cursor = threadListNextCursor
     isLoadingRemainingThreadPages = true
 
     try {
-      const page = await getThreadGroupsPage(threadListNextCursor, getBackgroundThreadListLimit())
+      const page = await getThreadGroupsPage(cursor, getBackgroundThreadListLimit())
+      if (threadListNextCursor !== cursor) return
       threadListNextCursor = page.nextCursor
       hasLoadedAllThreadPages = page.nextCursor === null
       isThreadListFullyLoaded.value = hasLoadedAllThreadPages
@@ -4163,6 +4206,41 @@ export function useDesktopState() {
         scheduleRemainingThreadPages(loadedThreadListRootsState ?? rootsState)
       }
     }
+  }
+
+  function applySidebarDirectory(snapshot: WorkspaceSidebar): void {
+    if (snapshot.revision !== sidebarRevision) {
+      const firstPageIds = new Set(flattenThreads(snapshot.groups).map(thread => thread.id))
+      const remaining = loadedThreadListGroups
+        .map(group => ({ ...group, threads: group.threads.filter(thread =>
+          !sidebarFirstPageIds.has(thread.id) || firstPageIds.has(thread.id)) }))
+        .filter(group => group.threads.length > 0)
+      sidebarFirstPageIds = firstPageIds
+      sidebarRevision = snapshot.revision
+      loadedThreadListGroups = snapshot.nextCursor ? mergeThreadGroupPages(remaining, snapshot.groups) : snapshot.groups
+      workspaceRootsState.value = snapshot.rootsState
+      loadedThreadListRootsState = snapshot.rootsState
+      if (Object.keys(snapshot.titles).length > 0) threadTitleById.value = { ...threadTitleById.value, ...snapshot.titles }
+      void hydrateWorkspaceRootsStateIfNeeded(snapshot.groups, snapshot.rootsState)
+      applyThreadGroups(loadedThreadListGroups, snapshot.rootsState)
+    }
+    hasLoadedThreads.value = true
+    isLoadingThreads.value = false
+    if (snapshot.refresh) return
+    if (sidebarFirstCursor !== snapshot.nextCursor) {
+      sidebarFirstCursor = snapshot.nextCursor
+      threadListNextCursor = snapshot.nextCursor
+      hasLoadedAllThreadPages = !threadListNextCursor
+      isThreadListFullyLoaded.value = hasLoadedAllThreadPages
+    }
+    if (threadListNextCursor && threadListBackgroundTimer === null) scheduleRemainingThreadPages(snapshot.rootsState)
+  }
+
+  async function finishThreadList(queueReady: Promise<void> | undefined, prune: boolean): Promise<void> {
+    if (queueReady) await queueReady
+    const flatThreads = flattenThreads(projectGroups.value)
+    if (prune) pruneThreadScopedState(flatThreads)
+    if (!selectedThreadId.value) setSelectedThreadId(flatThreads[0]?.id ?? '')
   }
 
   async function loadThreads(options: { force?: boolean; queueReady?: Promise<void> } = {}) {
@@ -4184,6 +4262,38 @@ export function useDesktopState() {
     }
 
     try {
+      if (supportsSidebarDirectory()) {
+        const version = ++sidebarLoadVersion
+        let showedCachedSidebar = false
+        window.clearTimeout(sidebarRefreshTimer)
+        const snapshot = await getWorkspaceSidebar({ force: options.force }, cached => {
+          if (!hasLoadedThreads.value && version === sidebarLoadVersion) {
+            applySidebarDirectory(cached)
+            showedCachedSidebar = true
+          }
+        })
+        if (snapshot) {
+          applySidebarDirectory(snapshot)
+          lastThreadListLoadAt = Date.now()
+          if (snapshot.refresh) {
+            sidebarRefreshTimer = window.setTimeout(async () => {
+              const verified = await getWorkspaceSidebar({ fresh: true })
+              if (version !== sidebarLoadVersion || !verified || verified.refresh) return
+              applySidebarDirectory(verified)
+              await finishThreadList(options.queueReady, hasLoadedAllThreadPages)
+            }, 350)
+          }
+          await finishThreadList(options.queueReady, !snapshot.refresh && hasLoadedAllThreadPages)
+          return
+        }
+        if (showedCachedSidebar) {
+          await finishThreadList(options.queueReady, false)
+          return
+        }
+        sidebarRevision = ''
+        sidebarFirstPageIds.clear()
+        sidebarFirstCursor = undefined
+      }
       const [page, rootsState] = await Promise.all([
         getThreadGroupsPage(),
         loadWorkspaceRootsStateForThreadList(),
@@ -4209,15 +4319,7 @@ export function useDesktopState() {
       }
 
       // Render the sidebar as soon as it is ready, but prune only after reading the queue.
-      if (options.queueReady) await options.queueReady
-      const flatThreads = flattenThreads(projectGroups.value)
-      pruneThreadScopedState(flatThreads)
-
-      const currentExists = flatThreads.some((thread) => thread.id === selectedThreadId.value)
-
-      if (!currentExists && !selectedThreadId.value) {
-        setSelectedThreadId(flatThreads[0]?.id ?? '')
-      }
+      await finishThreadList(options.queueReady, true)
     } finally {
       isLoadingThreads.value = false
     }
@@ -4249,7 +4351,7 @@ export function useDesktopState() {
     const alreadyLoaded = loadedMessagesByThreadId.value[threadId] === true
     const shouldShowLoading = options.silent !== true && !alreadyLoaded
     if (shouldShowLoading) {
-      isLoadingMessages.value = true
+      loadingMessageThreads.value = { ...loadingMessageThreads.value, [threadId]: true }
     }
 
     const loadPromise = (async () => {
@@ -4278,7 +4380,11 @@ export function useDesktopState() {
 
       // Viewing history must not reserve the single writer for this web process.
       // Acquire ownership only when sending, not when browsing or refreshing.
-      const detail = await getThreadDetail(threadId)
+      const detail = shouldShowLoading && historyCacheEnabled()
+        ? await getThreadDetail(threadId, cached => {
+          if (selectedThreadId.value === threadId) historyCachePreview.value = { threadId, messages: cached }
+        })
+        : await getThreadDetail(threadId)
 
       if (detail.modelProvider) {
         setThreadModelProviderId(threadId, detail.modelProvider)
@@ -4352,8 +4458,9 @@ export function useDesktopState() {
         lastMessageLoadFailureAtByThreadId.set(threadId, Date.now())
         throw unknownError
       } finally {
+      if (historyCachePreview.value?.threadId === threadId) historyCachePreview.value = undefined
       if (shouldShowLoading) {
-        isLoadingMessages.value = false
+        loadingMessageThreads.value = omitKey(loadingMessageThreads.value, threadId)
       }
       }
     })().finally(() => {
@@ -4417,39 +4524,30 @@ export function useDesktopState() {
 
   async function refreshSkills(options: { force?: boolean } = {}): Promise<void> {
     const selectedCwd = selectedThread.value?.cwd?.trim() ?? ''
-    const skillsLoadKey = selectedCwd || '__global__'
-    if (refreshSkillsPromise) {
-      await refreshSkillsPromise
-      return
-    }
-    if (
-      options.force !== true &&
-      hasLoadedSkills &&
-      lastSkillsLoadKey === skillsLoadKey &&
-      Date.now() - lastSkillsLoadAt < RECENT_SKILLS_LOAD_REUSE_MS
-    ) {
-      return
-    }
+    const key = selectedCwd || '__global__'
+    const force = options.force === true
+    if (skillsRequest?.key === key && !force) return skillsRequest.promise
+    if (!force && hasLoadedSkills && lastSkillsLoadKey === key &&
+      Date.now() - lastSkillsLoadAt < RECENT_SKILLS_LOAD_REUSE_MS) return
 
-    refreshSkillsPromise = (async () => {
-      try {
-        const cwds = selectedCwd ? [selectedCwd] : undefined
-        const [skills, plugins, snapshot] = await Promise.all([getSkillsList(cwds), getInstalledPlugins(cwds), getExtensions(cwds)])
-        if ((selectedThread.value?.cwd?.trim() ?? '') !== selectedCwd) return
+    const isCurrent = () => skillsRequest?.promise === request &&
+      (selectedThread.value?.cwd?.trim() ?? '') === selectedCwd
+    const request = getInstalledExtensions(selectedCwd ? [selectedCwd] : undefined, force)
+      .then(({ skills, plugins }) => {
+        if (!isCurrent()) return
         installedSkills.value = skills
         installedPlugins.value = plugins
-        extensionStatus.value = snapshot.syncError || (snapshot.syncing ? '正在后台同步桌面端插件…' : '已同步本机技能与插件')
+        extensionStatus.value = '已读取本机技能与插件'
         hasLoadedSkills = true
         lastSkillsLoadAt = Date.now()
-        lastSkillsLoadKey = skillsLoadKey
-      } catch {
-        extensionStatus.value = '同步失败，保留上次列表；请重新打开选项框重试。'
-      } finally {
-        refreshSkillsPromise = null
-      }
-    })()
-
-    await refreshSkillsPromise
+        lastSkillsLoadKey = key
+      }).catch(() => {
+        if (isCurrent()) extensionStatus.value = '本机列表读取失败，已保留上次结果。'
+      }).finally(() => {
+        if (skillsRequest?.promise === request) skillsRequest = null
+      })
+    skillsRequest = { key, promise: request }
+    return request
   }
 
   async function refreshAncillaryState(
@@ -4534,12 +4632,17 @@ export function useDesktopState() {
 
     try {
       await loadMessages(threadId)
-      await refreshModelPreferences({ includeProviderModels: true })
+      if (selectedThreadId.value !== threadId) return 'ok'
+      if (supportsSidebarDirectory()) {
+        void refreshModelPreferences({ includeProviderModels: true, reuse: true }).catch(() => {})
+      } else {
+        await refreshModelPreferences({ includeProviderModels: true })
+      }
       void refreshSkills()
       return 'ok'
     } catch (unknownError) {
       const message = unknownError instanceof Error ? unknownError.message : 'Unknown application error'
-      error.value = message
+      if (selectedThreadId.value === threadId) error.value = message
       const result = isThreadNotFoundError(unknownError) ? 'not-found' : 'error'
       if (threadId.trim()) {
         setTurnErrorForThread(threadId, message, { transient: true })
@@ -4632,47 +4735,34 @@ export function useDesktopState() {
     }
   }
 
-  async function forkThreadFromTurn(threadId: string, turnIndex: number): Promise<string> {
+  async function forkThreadFromTurn(threadId: string, turnId: string): Promise<string> {
     const normalizedThreadId = threadId.trim()
-    if (!normalizedThreadId || !Number.isInteger(turnIndex) || turnIndex < 0) return ''
+    const lastTurnId = turnId.trim()
+    if (!normalizedThreadId || !lastTurnId) return ''
 
     if (inProgressById.value[normalizedThreadId] === true) {
       error.value = 'Finish the current turn before forking from a response.'
       return ''
     }
 
-    if (loadedMessagesByThreadId.value[normalizedThreadId] !== true) {
-      try {
-        await loadMessages(normalizedThreadId)
-      } catch (unknownError) {
-        error.value = unknownError instanceof Error ? unknownError.message : 'Unknown application error'
-        return ''
-      }
-    }
-
-    const sourceMessages = persistedMessagesByThreadId.value[normalizedThreadId] ?? []
-    let lastTurnIndex = -1
-    for (const message of sourceMessages) {
-      if (typeof message.turnIndex === 'number' && Number.isFinite(message.turnIndex)) {
-        lastTurnIndex = Math.max(lastTurnIndex, message.turnIndex)
-      }
-    }
-
-    if (lastTurnIndex >= 0 && turnIndex > lastTurnIndex) return ''
-
     const sourceThread = flattenThreads(sourceGroups.value).find((row) => row.id === normalizedThreadId) ?? null
 
     try {
       error.value = ''
-      const forked = await forkThread(normalizedThreadId)
+      const forked = await forkThread(normalizedThreadId, { lastTurnId })
       const forkedThreadId = forked.threadId.trim()
       if (!forkedThreadId) return ''
 
       const forkedCwd = forked.cwd.trim() || sourceThread?.cwd?.trim() || ''
-      const forkedThreadTitle = toForkedThreadTitle(sourceThread?.title || sourceThread?.preview || 'Untitled thread')
+      const forkedThreadTitle = forked.title || sourceThread?.title || sourceThread?.preview || 'Untitled thread'
+      if (forked.title) threadTitleById.value = { ...threadTitleById.value, [forkedThreadId]: forked.title }
       insertOptimisticThread(forkedThreadId, forkedCwd, forkedThreadTitle)
       setThreadModelId(forkedThreadId, forked.model)
       setPersistedMessagesForThread(forkedThreadId, forked.messages)
+      hasMoreOlderMessagesByThreadId.value = {
+        ...hasMoreOlderMessagesByThreadId.value,
+        [forkedThreadId]: forked.hasMoreOlder,
+      }
       loadedMessagesByThreadId.value = {
         ...loadedMessagesByThreadId.value,
         [forkedThreadId]: true,
@@ -4692,14 +4782,8 @@ export function useDesktopState() {
       setTurnErrorForThread(forkedThreadId, null)
       setThreadInProgress(forkedThreadId, false)
 
-      const turnsToRollback = lastTurnIndex - turnIndex
-      if (turnsToRollback > 0) {
-        const rolledBackMessages = await rollbackThread(forkedThreadId, turnsToRollback)
-        setPersistedMessagesForThread(forkedThreadId, rolledBackMessages)
-      }
-
-      await renameThreadById(forkedThreadId, forkedThreadTitle)
       setSelectedThreadId(forkedThreadId)
+      if (!forked.title) error.value = '分叉已创建，但未能保存编号名称。'
       void loadThreads().catch(() => {})
       return forkedThreadId
     } catch (unknownError) {
@@ -4734,7 +4818,10 @@ export function useDesktopState() {
       const insertIndex = typeof queueInsertIndex === 'number'
         ? Math.max(0, Math.min(queueInsertIndex, nextQueue.length))
         : nextQueue.length
+      const model = readModelIdForThread(threadId)
       nextQueue.splice(insertIndex, 0, {
+        model: model || undefined,
+        serviceTier: turnTier(model),
         id,
         text: nextText,
         imageUrls,
@@ -4750,7 +4837,7 @@ export function useDesktopState() {
         ...queuedMessagesByThreadId.value,
         [threadId]: nextQueue,
       }
-      persistQueueState()
+      persistQueueState(threadId)
       return
     }
 
@@ -4846,15 +4933,15 @@ export function useDesktopState() {
       try {
         const startedThread = await startThread(targetCwd || undefined, selectedModel || undefined, projectId)
         threadId = startedThread.threadId
-        setThreadModelId(threadId, startedThread.model)
+        setThreadModelId(threadId, startedThread.model || selectedModel)
         setThreadModelProviderId(threadId, startedThread.modelProvider || activeProviderId.value)
         setSelectedCollaborationModeForThread(threadId, selectedMode)
       } catch (unknownError) {
-        if (selectedModel && selectedModel !== MODEL_FALLBACK_ID && isUnsupportedChatGptModelError(unknownError)) {
+        if (selectedModel && fallbackModelId && selectedModel !== fallbackModelId && isUnsupportedChatGptModelError(unknownError)) {
           await applyFallbackModelSelection()
-          const fallbackThread = await startThread(targetCwd || undefined, MODEL_FALLBACK_ID, projectId)
+          const fallbackThread = await startThread(targetCwd || undefined, fallbackModelId, projectId)
           threadId = fallbackThread.threadId
-          setThreadModelId(threadId, fallbackThread.model)
+          setThreadModelId(threadId, fallbackThread.model || fallbackModelId)
           setThreadModelProviderId(threadId, fallbackThread.modelProvider || activeProviderId.value)
           setSelectedCollaborationModeForThread(threadId, selectedMode)
         } else {
@@ -5002,9 +5089,10 @@ export function useDesktopState() {
           skills.length > 0 ? skills : undefined,
           fileAttachments,
           collaborationMode,
+          turnTier(modelId),
         )
       } catch (unknownError) {
-        if (modelId && modelId !== MODEL_FALLBACK_ID && isUnsupportedChatGptModelError(unknownError)) {
+        if (modelId && fallbackModelId && modelId !== fallbackModelId && isUnsupportedChatGptModelError(unknownError)) {
           await applyFallbackModelSelection(threadId)
           setPendingTurnRequest(threadId, {
             text: normalizedText,
@@ -5019,11 +5107,12 @@ export function useDesktopState() {
             threadId,
             nextText,
             normalizedImageUrls,
-            MODEL_FALLBACK_ID,
+            fallbackModelId,
             reasoningEffort || undefined,
             skills.length > 0 ? skills : undefined,
             fileAttachments,
             collaborationMode,
+            turnTier(fallbackModelId),
           )
         } else {
           throw unknownError
@@ -5356,6 +5445,10 @@ export function useDesktopState() {
       const hasVersionChange = currentVersion.length > 0 && currentVersion !== loadedVersion
       const isInProgress = inProgressById.value[threadId] === true
 
+      // Live output is already applied by notifications. Keep a bounded reconciliation read
+      // for missed events, and always honor explicit refreshes and terminal notifications.
+      if (!force && isInProgress && loadedMessagesByThreadId.value[threadId] && hasActiveStreamProtection(threadId)
+        && Date.now() - (lastMessageLoadAtByThreadId.get(threadId) ?? 0) < 30_000) return
       if (force || isInProgress || hasVersionChange) {
         await loadMessages(threadId, { silent: true, force: force || hasVersionChange })
       }
@@ -5377,7 +5470,7 @@ export function useDesktopState() {
       void refresh.finally(() => {
         if (stopNotificationStream) scheduleThreadStatusSync()
       })
-    }, THREAD_STATUS_SYNC_INTERVAL_MS)
+    }, supportsSidebarDirectory() && !hasActiveInProgressThreads() ? IDLE_STATUS_SYNC_INTERVAL_MS : THREAD_STATUS_SYNC_INTERVAL_MS)
   }
 
   async function syncFromNotifications(): Promise<void> {
@@ -5447,6 +5540,10 @@ export function useDesktopState() {
   async function recoverBridgeState(): Promise<void> {
     await loadPendingServerRequestsFromBridge()
     pendingThreadsRefresh = !hasLoadedThreads.value
+    if (selectedThreadId.value && inProgressById.value[selectedThreadId.value]) {
+      pendingThreadMessageRefresh.add(selectedThreadId.value)
+      pendingThreadMessageForceRefresh.add(selectedThreadId.value)
+    }
     if (
       selectedThreadId.value &&
       loadedMessagesByThreadId.value[selectedThreadId.value] !== true
@@ -5457,6 +5554,7 @@ export function useDesktopState() {
   }
 
   function refreshWorkspaceProjects(force = false): Promise<void> {
+    if (supportsSidebarDirectory()) return loadThreads({ force }).catch(() => {})
     if (projectSyncPromise) return force ? projectSyncPromise.then(() => loadThreads({ force: true })) : projectSyncPromise
     projectSyncPromise = (async () => {
       try {
@@ -5476,7 +5574,7 @@ export function useDesktopState() {
   }
 
   function scheduleProjectSync(): void {
-    if (typeof window === 'undefined' || projectSyncTimer !== null) return
+    if (typeof window === 'undefined' || projectSyncTimer !== null || supportsSidebarDirectory()) return
     projectSyncTimer = window.setTimeout(() => {
       projectSyncTimer = null
       const refresh = typeof document !== 'undefined' && document.visibilityState === 'hidden' ? Promise.resolve() : refreshWorkspaceProjects()
@@ -5495,7 +5593,7 @@ export function useDesktopState() {
         setThreadInProgress(state.threadId, state.activity !== 'idle')
       }
     }, { immediate: true })
-    if (hasLoadedThreads.value) void refreshWorkspaceProjects()
+    if (hasLoadedThreads.value && !supportsSidebarDirectory()) void refreshWorkspaceProjects()
     scheduleProjectSync()
     scheduleThreadStatusSync()
     void loadPendingServerRequestsFromBridge()
@@ -5510,7 +5608,12 @@ export function useDesktopState() {
     })
   }
 
-  async function loadPendingServerRequestsFromBridge(): Promise<void> {
+  let pendingRequestsRead: Promise<void> | undefined
+  function loadPendingServerRequestsFromBridge(): Promise<void> {
+    return pendingRequestsRead ??= readPendingServerRequests().finally(() => { pendingRequestsRead = undefined })
+  }
+
+  async function readPendingServerRequests(): Promise<void> {
     try {
       const rows = await getPendingServerRequests()
       const normalizedRequests = rows
@@ -5569,6 +5672,8 @@ export function useDesktopState() {
       window.clearTimeout(threadListBackgroundTimer)
       threadListBackgroundTimer = null
     }
+    if (typeof window !== 'undefined') window.clearTimeout(sidebarRefreshTimer)
+    sidebarLoadVersion++
     if (typeof window !== 'undefined') {
       for (const timerId of delayedTurnSyncTimerByThreadId.values()) {
         window.clearTimeout(timerId)
@@ -5699,6 +5804,7 @@ export function useDesktopState() {
     isLoadingThreads,
     isThreadListFullyLoaded,
     isLoadingMessages,
+    historyCachePreview,
     isLoadingOlderMessages,
     isSendingMessage,
     isInterruptingTurn,
@@ -5745,6 +5851,7 @@ export function useDesktopState() {
 
     setSelectedReasoningEffort,
     updateSelectedSpeedMode,
+    refreshModelPreferences,
     respondToPendingServerRequest,
     renameProject,
     removeProject,

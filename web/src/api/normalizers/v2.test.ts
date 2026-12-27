@@ -54,6 +54,18 @@ it('preserves native project membership, including an explicit projectless chat'
 })
 
 describe('normalizeThreadMessagesV2', () => {
+  it('keeps per-message timestamps and uses turn timing only for the first request or final reply', () => {
+    const response = threadReadResponseWithContent([
+      { id: 'first', type: 'userMessage', clientId: null, content: [{ type: 'text', text: 'First', text_elements: [] }] },
+      { id: 'progress', type: 'agentMessage', text: 'Progress', phase: 'commentary', memoryCitation: null },
+      { id: 'later', type: 'userMessage', clientId: null, content: [{ type: 'text', text: 'Later', text_elements: [] }] },
+      { id: 'final', type: 'agentMessage', text: 'Final', phase: 'final_answer', memoryCitation: null },
+    ])
+    Object.assign(response.thread.turns[0], { startedAt: 100, completedAt: 106 })
+    Object.assign(response.thread.turns[0].items[1], { startedAtMs: 101_500, completedAtMs: 102_500 })
+    expect(normalizeThreadMessagesV2(response).map(message => message.timestampMs))
+      .toEqual([100_000, 102_500, undefined, 106_000])
+  })
   function normalizeUser(text: string, images: string[] = []) {
     return normalizeThreadMessagesV2(threadReadResponseWithContent([{
       id: 'attachment-user', type: 'userMessage', clientId: null,
